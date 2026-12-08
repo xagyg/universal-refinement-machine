@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use the Universal Refinement Machine in your work, please cite it as below."
+title: "Universal Refinement Machine"
+abstract: "Turns Z specifications into working Python or C# code, using an LLM to write the code and the spec itself to check it."
+type: software
+authors:
+  - family-names: Long
+    given-names: Brad
+date-released: 2026-12-08
+license: MIT
+repository-code: "https://github.com/xagyg/universal-refinement-machine"
+url: "https://github.com/xagyg/universal-refinement-machine"
+keywords:
+  - Z notation
+  - formal specification
+  - refinement
+  - code generation
+  - LLM

@@ -43,3 +43,23 @@ the shape of the generated code.
 
 [docs/language.md](docs/language.md) covers box and brace schemas, the `---` and `|`
 dividers, paragraphs, and the ASCII operator table. Not-equals is only `/=`.
+
+## Cite
+
+If you use the Universal Refinement Machine in your work, please cite it. The same
+details are in [CITATION.cff](CITATION.cff), which GitHub shows as "Cite this repository".
+
+> Brad Long. *Universal Refinement Machine: turns Z specifications into working
+> Python or C# code, using an LLM to write the code and the spec itself to check it.*
+> 2026. https://github.com/xagyg/universal-refinement-machine
+
+```bibtex
+@software{long_universal_refinement_machine_2026,
+  author = {Long, Brad},
+  title  = {Universal Refinement Machine},
+  year   = {2026},
+  url    = {https://github.com/xagyg/universal-refinement-machine},
+  note   = {Turns Z specifications into working Python or C# code, using an LLM to
+            write the code and the spec itself to check it}
+}
+```
