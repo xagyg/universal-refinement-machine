@@ -23,6 +23,8 @@ public sealed class Failure
     [JsonPropertyName("before")] public Dictionary<string, string>? Before { get; set; }
     [JsonPropertyName("after")] public Dictionary<string, string>? After { get; set; }
     [JsonPropertyName("outputs")] public Dictionary<string, string>? Outputs { get; set; }
+    /// <summary>Object-Z: how the operation changed other objects.</summary>
+    [JsonPropertyName("objects")] public List<string>? Objects { get; set; }
     [JsonPropertyName("failed")] public List<string>? Failed { get; set; }
     [JsonPropertyName("trace")] public List<string>? Trace { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
@@ -48,6 +50,8 @@ public sealed class Report
     [JsonPropertyName("failures")] public List<Failure> Failures { get; set; } = [];
     [JsonPropertyName("warnings")] public List<string> Warnings { get; set; } = [];
     [JsonPropertyName("stats")] public Stats? Stats { get; set; }
+    /// <summary>Object-Z: statistics per class, in the order the classes were checked.</summary>
+    [JsonPropertyName("class_stats")] public Dictionary<string, Stats>? ClassStats { get; set; }
     /// <summary>Generate/repair rounds used (set by the generator).</summary>
     [JsonPropertyName("rounds")] public int? Rounds { get; set; }
 
@@ -66,7 +70,10 @@ public sealed class Report
     public string Summary()
     {
         var lines = new List<string> { Ok ? "PASS" : $"FAIL ({Failures.Count} problem(s))" };
-        if (Stats != null)
+        if (ClassStats != null)
+            foreach (var (cls, st) in ClassStats)
+                lines.Add($"  {cls}: runs {st.Runs}, steps_checked {st.StepsChecked}, calls {Fmt(st.Calls)}, refusals {Fmt(st.Refusals)}");
+        else if (Stats != null)
         {
             lines.Add($"  runs: {Stats.Runs}");
             lines.Add($"  steps_checked: {Stats.StepsChecked}");
@@ -89,7 +96,7 @@ public sealed class Report
                 }
             }
             Add("operation", f.Operation); Add("inputs", f.Inputs); Add("before", f.Before);
-            Add("after", f.After); Add("outputs", f.Outputs); Add("failed", f.Failed);
+            Add("after", f.After); Add("outputs", f.Outputs); Add("objects", f.Objects); Add("failed", f.Failed);
             Add("trace", f.Trace); Add("error", f.Error);
         }
         foreach (var w in Warnings) lines.Add($"! {w}");
@@ -105,6 +112,25 @@ public sealed class Report
     public string FailuresJson(int n) => JsonSerializer.Serialize(Failures.Take(n).ToList(), Json);
 }
 
+/// <summary>Object-Z: the implementation's objects, numbered in the order the checker sees
+/// them (Account#1, Account#2, ...). It keeps them alive, so numbers stay unique.</summary>
+public sealed class Registry
+{
+    readonly Dictionary<object, ObjRef> refs = new(ReferenceEqualityComparer.Instance);
+    public List<object> Objs { get; } = [];
+
+    public ObjRef Ref(object obj)
+    {
+        if (!refs.TryGetValue(obj, out var r))
+        {
+            r = new ObjRef(obj.GetType().Name, Objs.Count + 1, obj);
+            refs[obj] = r;
+            Objs.Add(obj);
+        }
+        return r;
+    }
+}
+
 public sealed class Checker
 {
     readonly Spec spec;
@@ -112,10 +138,19 @@ public sealed class Checker
     readonly Random rng;
     readonly Dictionary<string, List<object>> universe;
     readonly Report report = new();
-    readonly List<string> stateVars;
     readonly Type? refusal;
+    readonly bool oz;
     Dictionary<string, object> consts = [];
     Dictionary<string, object> lastState = [];
+    // the class (state, Init, operations) being driven
+    Schema curState = null!;
+    Schema? curInit;
+    List<Schema> curOps = [];
+    List<string> stateVars = [];
+    // Object-Z: the objects seen in this run, their states, and those the state refers to
+    Registry registry = new();
+    Heap heap = new();
+    HashSet<ObjRef> near = [];
 
     public Checker(Spec spec, Assembly asm, int pool = 4, int seed = 0)
     {
@@ -124,9 +159,19 @@ public sealed class Checker
         this.asm = asm;
         rng = new Random(seed);
         universe = spec.Given.ToDictionary(g => g, g => Enumerable.Range(1, pool).Select(i => (object)$"{g}_{i}").ToList());
-        stateVars = spec.State.VarNames;
+        oz = spec.Classes.Count > 0;
+        Target(spec.State, spec.Init, spec.Operations);
         refusal = FindType("PreconditionException") is { } t && typeof(Exception).IsAssignableFrom(t) ? t : null;
     }
+
+    void Target(Schema state, Schema? init, List<Schema> ops)
+    {
+        curState = state; curInit = init; curOps = ops;
+        stateVars = state.VarNames;
+    }
+
+    /// <summary>An operation's name in reports: Class.Op for Object-Z.</summary>
+    string Label(string name) => oz ? $"{curState.Name}.{name}" : name;
 
     Type? FindType(string name)
     {
@@ -146,7 +191,17 @@ public sealed class Checker
     /// <summary>Convert an implementation value; enum members match free-type constants
     /// regardless of case (Result.TooLow is tooLow).</summary>
     object? FromClr(object? v) => Interop.FromClr(v, name =>
-        spec.FreeTypes.Values.SelectMany(c => c).FirstOrDefault(c => string.Equals(c, name, StringComparison.OrdinalIgnoreCase)) ?? name);
+        spec.FreeTypes.Values.SelectMany(c => c).FirstOrDefault(c => string.Equals(c, name, StringComparison.OrdinalIgnoreCase)) ?? name,
+        oz ? ObjectHook : null);
+
+    /// <summary>Object-Z: an implementation object (one with AbstractState()) becomes its ObjRef.</summary>
+    ObjRef? ObjectHook(object v)
+    {
+        var t = v.GetType();
+        if (t.IsPrimitive || v is string || v is System.Collections.IEnumerable) return null;
+        return t.GetMethod("AbstractState", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes) != null
+            ? registry.Ref(v) : null;
+    }
 
     // -- helpers ------------------------------------------------------------------------------
 
@@ -156,6 +211,13 @@ public sealed class Checker
     /// outputs (and any atom listed in drop).</summary>
     public static Node ExplicitPre(Node pred, IReadOnlySet<string> afterNames, IReadOnlyCollection<Node>? drop = null)
     {
+        // Object-Z: a promoted operation a.Op contributes its own precondition
+        if (pred.Kind == "promote") return pred.S == "INIT" ? pred : Node.Promote(pred[0]!, pred.S!, pre: true);
+        if (pred.Kind == "dist")
+        {
+            var body = ExplicitPre(pred[0]!, afterNames, drop);
+            return body.IsTrue ? TrueNode : Node.Dist(pred.S!, pred.Decls, body);
+        }
         if (pred.Kind is "and" or "or")
         {
             var a = ExplicitPre(pred[0]!, afterNames, drop);
@@ -163,9 +225,13 @@ public sealed class Checker
             if (pred.Kind == "and") return a.IsTrue ? b : b.IsTrue ? a : Node.And(a, b);
             return a.IsTrue || b.IsTrue ? TrueNode : Node.Or(a, b);
         }
-        if ((drop != null && drop.Contains(pred)) || Ast.FreeNames(pred).Overlaps(afterNames)) return TrueNode;
+        if ((drop != null && drop.Contains(pred)) || Ast.FreeNames(pred).Overlaps(afterNames) || MentionsAfterObject(pred)) return TrueNode;
         return pred;
     }
+
+    /// <summary>An attribute after the operation (a.x').</summary>
+    static bool MentionsAfterObject(Node? pred) =>
+        pred != null && ((pred.Kind == "dot" && pred.S!.EndsWith('\'')) || pred.Kids.Any(MentionsAfterObject));
 
     public static List<string> FailingConjuncts(Node pred, Env env, int limit = 6)
     {
@@ -301,6 +367,12 @@ public sealed class Checker
 
     Dictionary<string, object> Abstract(object obj)
     {
+        if (oz)
+        {
+            var root = registry.Ref(obj);
+            heap = Snapshot();
+            return new Dictionary<string, object>(heap[root]);
+        }
         var m = obj.GetType().GetMethod("AbstractState", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes)
                 ?? throw new InvalidOperationException("the class has no public AbstractState() method");
         var raw = Invoke(m, obj, []);
@@ -311,6 +383,62 @@ public sealed class Checker
             throw new InvalidOperationException($"AbstractState() keys mismatch: missing [{string.Join(", ", missing)}], unexpected [{string.Join(", ", extra)}]");
         return stateVars.ToDictionary(k => k, k => FromClr(st[k]) ?? throw new InvalidOperationException($"AbstractState()[\"{k}\"] is null"));
     }
+
+    /// <summary>Object-Z: the abstract state of every object seen so far (objects found in
+    /// abstract states are registered as they turn up, and read in turn).</summary>
+    Heap Snapshot()
+    {
+        var h = new Heap();
+        for (int i = 0; i < registry.Objs.Count; i++)
+        {
+            var obj = registry.Objs[i];
+            var r = registry.Ref(obj);
+            if (!spec.Classes.TryGetValue(r.Cls, out var cls))
+                throw new InvalidOperationException($"the state holds a {r.Cls} object, but the spec has no class {r.Cls}");
+            var m = obj.GetType().GetMethod("AbstractState", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes)
+                    ?? throw new InvalidOperationException($"{r.Cls} has no public AbstractState() method");
+            var st = Keyed(Invoke(m, obj, [])) ?? throw new InvalidOperationException($"{r.Cls}.AbstractState() must return a Dictionary<string, object?>");
+            var names = cls.State!.VarNames;
+            var missing = names.Where(v => !st.ContainsKey(v)).Order().ToList();
+            var extra = st.Keys.Where(k => !names.Contains(k)).Order().ToList();
+            if (missing.Count > 0 || extra.Count > 0)
+                throw new InvalidOperationException($"{r.Cls}.AbstractState() keys mismatch: missing [{string.Join(", ", missing)}], unexpected [{string.Join(", ", extra)}]");
+            h[r] = names.ToDictionary(k => k, k => FromClr(st[k]) ?? throw new InvalidOperationException($"{r.Cls}.AbstractState()[\"{k}\"] is null"));
+        }
+        return h;
+    }
+
+    static bool Owns(Node? t) => t != null && ((t.Kind == "prefix" && t.S == "own") || t.Kids.Any(Owns));
+
+    static IEnumerable<ObjRef> RefsIn(object v)
+    {
+        switch (v)
+        {
+            case ObjRef r: yield return r; break;
+            case ZSet s: foreach (var x in s) foreach (var y in RefsIn(x)) yield return y; break;
+            case ZSeq q: foreach (var x in q) foreach (var y in RefsIn(x)) yield return y; break;
+            case ZTuple t: foreach (var x in t.Items) foreach (var y in RefsIn(x)) yield return y; break;
+        }
+    }
+
+    static List<string> ShowHeapChanges(Heap before, Heap after, ObjRef? skip)
+    {
+        var output = new List<string>();
+        foreach (var r in before.Keys.Union(after.Keys).OrderBy(r => r.N))
+        {
+            if (r.Equals(skip)) continue;
+            var a = before.GetValueOrDefault(r);
+            var b = after.GetValueOrDefault(r);
+            if (a != null && b != null && StateEquals(a, b)) continue;
+            output.Add($"{r}: {(a == null ? "(new)" : Fmt(ShowState(a)))} -> {(b == null ? "(gone)" : Fmt(ShowState(b)))}");
+        }
+        return output;
+    }
+
+    static string Fmt(Dictionary<string, string> d) => "{" + string.Join(", ", d.Select(kv => $"{kv.Key}: {kv.Value}")) + "}";
+
+    static bool HeapChanged(Heap before, Heap after) =>
+        after.Any(kv => !before.TryGetValue(kv.Key, out var a) || !StateEquals(a, kv.Value));
 
     /// <summary>A string-keyed dictionary from the implementation, or null.</summary>
     static Dictionary<string, object?>? Keyed(object? raw)
@@ -364,7 +492,7 @@ public sealed class Checker
     {
         var env = MakeEnv(st);
         var bad = new List<string>();
-        foreach (var (n, t) in spec.State!.Decls)
+        foreach (var (n, t) in curState.Decls)
         {
             if (!IsMember(st[n], t, env))
             {
@@ -377,10 +505,55 @@ public sealed class Checker
             report.Fail(With(ctx, "type", $"state has ill-typed variables {where}", bad));
             return false;
         }
-        if (!SafeHolds(spec.State.Pred, env, "state invariant"))
+        if (!SafeHolds(curState.Pred, env, "state invariant"))
         {
-            report.Fail(With(ctx, "invariant", $"state invariant broken {where}", FailingConjuncts(spec.State.Pred, env)));
+            report.Fail(With(ctx, "invariant", $"state invariant broken {where}", FailingConjuncts(curState.Pred, env)));
             return false;
+        }
+        return true;
+    }
+
+    /// <summary>Object-Z: every other object satisfies its class's state schema, and each
+    /// object reached through an 'own' reference has exactly one owner.</summary>
+    bool CheckObjects(Heap h, ObjRef root, string where, Failure ctx)
+    {
+        foreach (var (r, st) in h.OrderBy(kv => kv.Key.N))
+        {
+            if (r.Equals(root)) continue;
+            var sch = spec.Classes[r.Cls].State!;
+            var b = new Dictionary<string, object>(st) { [Env.HeapBefore] = h };
+            var env = MakeEnv(b);
+            var bad = sch.Decls.Where(d => !IsMember(st[d.Name], d.Type, env))
+                .Select(d => $"{r}.{d.Name} = {Z.Show(st[d.Name])} is not in {Unparse.Text(d.Type)}").ToList();
+            if (bad.Count > 0)
+            {
+                report.Fail(With(ctx, "type", $"object {r} has ill-typed variables {where}", bad));
+                return false;
+            }
+            if (!SafeHolds(sch.Pred, env, $"invariant of {r.Cls}"))
+            {
+                report.Fail(With(ctx, "invariant", $"invariant of {r} broken {where}",
+                    FailingConjuncts(sch.Pred, env).Select(c => $"{r}: {c}").ToList()));
+                return false;
+            }
+        }
+        var owners = new Dictionary<ObjRef, List<string>>();
+        foreach (var (r, st) in h)
+            foreach (var (n, t) in spec.Classes[r.Cls].State!.Decls)
+                if (Owns(t))
+                    foreach (var x in RefsIn(st[n]).Distinct())
+                    {
+                        if (!owners.TryGetValue(x, out var who)) owners[x] = who = [];
+                        who.Add($"{r}.{n}");
+                    }
+        foreach (var (x, who) in owners.OrderBy(kv => kv.Key.N))
+        {
+            if (who.Count > 1)
+            {
+                who.Sort(StringComparer.Ordinal);
+                report.Fail(With(ctx, "containment", $"{x} is owned twice {where}: by {string.Join(" and ", who)}"));
+                return false;
+            }
         }
         return true;
     }
@@ -389,14 +562,16 @@ public sealed class Checker
     {
         Kind = kind, Message = message, Failed = failed, Error = error,
         Operation = ctx.Operation, Inputs = ctx.Inputs, Before = ctx.Before, After = ctx.After,
-        Outputs = ctx.Outputs, Trace = ctx.Trace == null ? null : [.. ctx.Trace],
+        Outputs = ctx.Outputs, Objects = ctx.Objects, Trace = ctx.Trace == null ? null : [.. ctx.Trace],
     };
 
     /// <summary>Random inputs for Init (e.g. s? in InitGame) that satisfy its explicit precondition.</summary>
-    List<(string Name, object Value, object? ZType)> InitInputs(out Dictionary<string, object> zb)
+    List<(string Name, object Value, object? ZType)> InitInputs(out Dictionary<string, object> zb) =>
+        InitInputs(curInit, stateVars, out zb);
+
+    List<(string Name, object Value, object? ZType)> InitInputs(Schema? init, List<string> stateVars, out Dictionary<string, object> zb)
     {
         zb = [];
-        var init = spec.Init;
         if (init == null || init.Inputs.Count == 0) return [];
         var after = stateVars.Select(n => n + "'").Concat(init.Outputs.Select(o => o.Name)).ToHashSet();
         var pre = ExplicitPre(init.Pred, after);
@@ -413,12 +588,36 @@ public sealed class Checker
         return init.Inputs.Select(i => (Spec.StripDecoration(i.Name), b[i.Name], (object?)Evaluator.Eval(i.Type, env.Child(b)))).ToList();
     }
 
+    /// <summary>Object-Z: a new object for an input of class type, made with its class's
+    /// constructor (a subclass's, for poly C).</summary>
+    ObjRef Fresh(ClassType ty)
+    {
+        var names = ty.Classes().Order(StringComparer.Ordinal).ToList();
+        string name = names[rng.Next(names.Count)];
+        var t = FindType(name) ?? throw new UnevaluableException($"the implementation has no class {name}");
+        var cls = spec.Classes[name];
+        var args = InitInputs(cls.Init, cls.State!.VarNames, out _);
+        var ctor = t.GetConstructors().FirstOrDefault(c => c.GetParameters().Length == args.Count)
+                   ?? throw new UnevaluableException($"class {name} needs a public constructor with {args.Count} parameter(s)");
+        return registry.Ref(Invoke(ctor, null, Arrange(ctor, args))!);
+    }
+
     // -- random values --------------------------------------------------------------------------
 
     object Gen(object ty)
     {
         switch (ty)
         {
+            case ClassType ct:
+            {
+                // mostly objects the state refers to, sometimes any other, sometimes a new one
+                var close = near.Where(ct.Contains).OrderBy(x => x.N).ToList();
+                var existing = heap.Keys.Where(ct.Contains).OrderBy(x => x.N).ToList();
+                double roll = rng.NextDouble();
+                if (close.Count > 0 && roll < 0.6) return close[rng.Next(close.Count)];
+                if (existing.Count > 0 && roll < 0.85) return existing[rng.Next(existing.Count)];
+                return Fresh(ct);
+            }
             case BoolType: return rng.Next(2) == 1;
             case FiniteType ft: return ft.Elems[rng.Next(ft.Elems.Count)];
             case ZSet s:
@@ -467,37 +666,85 @@ public sealed class Checker
     public Report Run(int runs = 30, int steps = 20)
     {
         if (!SetupConstants()) return report;
-        var cls = FindType(spec.State!.Name);
+        if (!oz) return RunTarget(runs, steps);
+        // Object-Z: each class on its own, in the order written, then the system class
+        // every class's interface first, so one report lists everything missing
+        foreach (var (name, cls) in spec.Classes)
+            Interface(name, cls.Init, cls.Operations, cls.Parents);
+        if (!report.Ok) return report;
+        var stats = new Dictionary<string, Stats>();
+        var order = spec.Classes.Keys.Where(c => c != spec.System).Append(spec.System!).ToList();
+        foreach (var name in order)
+        {
+            var cls = spec.Classes[name];
+            Target(cls.State!, cls.Init, cls.Operations);
+            report.Stats = null;
+            RunTarget(runs, steps);
+            if (report.Stats != null) stats[name] = report.Stats;
+            if (!report.Ok) break;
+        }
+        report.Stats = null;
+        report.ClassStats = stats;
+        return report;
+    }
+
+    /// <summary>The implementation's class for a spec class, its operation methods and its
+    /// constructor, or null after reporting what is missing.</summary>
+    (Type Cls, Dictionary<string, MethodInfo> Methods, ConstructorInfo Ctor)? Interface(
+        string clsName, Schema? init, List<Schema> ops, IEnumerable<string>? parents = null)
+    {
+        string? where = oz ? clsName : null;
+        var cls = FindType(clsName);
         if (cls == null)
         {
-            report.Fail(new Failure { Kind = "interface", Message = $"the implementation has no class {spec.State.Name}" });
-            return report;
+            report.Fail(new Failure { Kind = "interface", Operation = where, Message = $"the implementation has no class {clsName}" });
+            return null;
         }
-        var ops = spec.Operations;
+        bool ok = true;
+        foreach (var parent in parents ?? [])
+            if (FindType(parent) is { } pt && !pt.IsAssignableFrom(cls))
+            {
+                report.Fail(new Failure { Kind = "interface", Operation = $"{clsName} : {parent}", Message = $"class {clsName} must inherit from {parent}, as the spec's class {clsName} does" });
+                ok = false;
+            }
         var methods = new Dictionary<string, MethodInfo>();
         foreach (var op in ops)
         {
             string name = Spec.Pascal(op.Name);
+            string label = oz ? $"{clsName}.{op.Name}" : op.Name;
             var cands = cls.GetMethods(BindingFlags.Public | BindingFlags.Instance).Where(m => m.Name == name).ToList();
             var m = cands.FirstOrDefault(c => c.GetParameters().Length == op.Inputs.Count) ?? cands.FirstOrDefault();
             if (m == null)
-                report.Fail(new Failure { Kind = "interface", Operation = op.Name, Message = $"class {cls.Name} has no public method {name}() for operation {op.Name}" });
+                report.Fail(new Failure { Kind = "interface", Operation = label, Message = $"class {cls.Name} has no public method {name}() for operation {op.Name}" });
             else if (m.GetParameters().Length != op.Inputs.Count)
-                report.Fail(new Failure { Kind = "interface", Operation = op.Name, Message = $"{cls.Name}.{name}() must take {op.Inputs.Count} parameter(s): {string.Join(", ", op.Inputs.Select(i => Spec.Param(i.Name)))}" });
-            else methods[op.Name] = m;
+                report.Fail(new Failure { Kind = "interface", Operation = label, Message = $"{cls.Name}.{name}() must take {op.Inputs.Count} parameter(s): {string.Join(", ", op.Inputs.Select(i => Spec.Param(i.Name)))}" });
+            else { methods[op.Name] = m; continue; }
+            ok = false;
         }
-        int initCount = spec.Init?.Inputs.Count ?? 0;
+        int initCount = init?.Inputs.Count ?? 0;
         var ctor = cls.GetConstructors().FirstOrDefault(c => c.GetParameters().Length == initCount);
         if (ctor == null)
-            report.Fail(new Failure { Kind = "interface", Message = $"class {cls.Name} needs a public constructor with {initCount} parameter(s)" +
-                (initCount > 0 ? $": {string.Join(", ", spec.Init!.Inputs.Select(i => Spec.Param(i.Name)))}" : "") });
-        if (!report.Ok) return report;
+        {
+            report.Fail(new Failure { Kind = "interface", Operation = oz ? $"{clsName}.INIT" : null, Message = $"class {cls.Name} needs a public constructor with {initCount} parameter(s)" +
+                (initCount > 0 ? $": {string.Join(", ", init!.Inputs.Select(i => Spec.Param(i.Name)))}" : "") });
+            ok = false;
+        }
+        return ok ? (cls, methods, ctor!) : null;
+    }
+
+    Report RunTarget(int runs, int steps)
+    {
+        if (Interface(curState.Name, curInit, curOps) is not var (cls, methods, ctor)) return report;
+        var ops = curOps;
 
         var calls = ops.ToDictionary(o => o.Name, _ => 0);
         var refusals = ops.ToDictionary(o => o.Name, _ => 0);
         int checkedSteps = 0;
         for (int run = 0; run < runs; run++)
         {
+            registry = new Registry();
+            heap = new Heap();
+            near = [];
             var initArgs = InitInputs(out var initIn);
             string call = "new " + CallText(cls.Name, initArgs);
             object obj;
@@ -515,18 +762,20 @@ public sealed class Checker
             var trace = new List<string> { call };
             var ctx = new Failure { Trace = [call] };
             if (!CheckState(st, "after initialisation", ctx)) return report;
-            if (spec.Init != null)
+            if (oz && !CheckObjects(heap, registry.Ref(obj), "after initialisation", ctx)) return report;
+            if (curInit != null)
             {
                 var b = new Dictionary<string, object>(initIn);
                 foreach (var (n, v) in st) b[n + "'"] = v;
+                if (oz) { b[Env.HeapBefore] = heap; b[Env.HeapAfter] = heap; }
                 var env = MakeEnv(b);
-                if (!SafeHolds(spec.Init.Pred, env, spec.Init.Name))
+                if (!SafeHolds(curInit.Pred, env, curInit.Name))
                 {
                     report.Fail(new Failure
                     {
-                        Kind = "init", Message = $"{call}: initial state does not satisfy {spec.Init.Name}",
+                        Kind = "init", Message = $"{call}: initial state does not satisfy {Label(curInit.Name)}",
                         Inputs = initIn.ToDictionary(kv => kv.Key, kv => Z.Show(kv.Value)),
-                        After = ShowState(st), Failed = FailingConjuncts(spec.Init.Pred, env), Trace = [call],
+                        After = ShowState(st), Failed = FailingConjuncts(curInit.Pred, env), Trace = [call],
                     });
                     return report;
                 }
@@ -543,37 +792,61 @@ public sealed class Checker
         report.Stats = new Stats { Runs = runs, StepsChecked = checkedSteps, Calls = calls, Refusals = refusals };
         foreach (var op in ops)
             if (calls[op.Name] > 0 && refusals[op.Name] == calls[op.Name])
-                report.Warn($"{op.Name} refused every call; its success path was never tested");
+                report.Warn($"{Label(op.Name)} refused every call; its success path was never tested");
         return report;
     }
 
     bool Step(object obj, Schema op, MethodInfo method, Dictionary<string, object> st, List<string> trace,
               Dictionary<string, int> calls, Dictionary<string, int> refusals)
     {
-        var preEnv = MakeEnv(st);
+        var before = heap;
+        Env PreEnv()
+        {
+            var b0 = new Dictionary<string, object>(st);
+            if (oz) b0[Env.HeapBefore] = before;
+            return MakeEnv(b0);
+        }
+        var preEnv = PreEnv();
+        var afterNames = stateVars.Select(n => n + "'").Concat(op.Outputs.Select(o => o.Name)).ToHashSet();
         var inputs = new Dictionary<string, object>();
         var args = new List<(string Name, object Value, object? ZType)>();
+        // Object-Z: objects picked at random rarely meet a precondition such as
+        // from? in accts, so usually try a few times for inputs that do
+        int attempts = oz && rng.NextDouble() < 0.8 ? 12 : 1;
+        near = oz ? st.Values.SelectMany(RefsIn).ToHashSet() : [];
         try
         {
-            foreach (var (n, t) in op.Inputs)
+            for (int attempt = 0; attempt < attempts; attempt++)
             {
-                var ty = Evaluator.Eval(t, preEnv.Child(inputs));
-                inputs[n] = Gen(ty);
-                args.Add((Spec.StripDecoration(n), inputs[n], ty));
+                inputs = [];
+                args = [];
+                foreach (var (n, t) in op.Inputs)
+                {
+                    var ty = Evaluator.Eval(t, preEnv.Child(inputs));
+                    inputs[n] = Gen(ty);
+                    args.Add((Spec.StripDecoration(n), inputs[n], ty));
+                }
+                if (oz)
+                {
+                    heap = before = Snapshot(); // new objects made for inputs
+                    preEnv = PreEnv();
+                    if (SafeHolds(ExplicitPre(op.Pred, afterNames), preEnv.Child(inputs), $"precondition of {op.Name}")) break;
+                }
             }
         }
         catch (Exception e) when (e is UnevaluableException or UndefinedException)
         {
-            report.Warn($"could not generate inputs for {op.Name}: {e.Message}");
+            report.Warn($"could not generate inputs for {Label(op.Name)}: {e.Message}");
             lastState = st;
             return true;
         }
         string call = CallText(method.Name, args);
+        if (oz) call = $"{registry.Ref(obj)}.{call}";
         trace.Add(call);
         calls[op.Name]++;
         var ctx = new Failure
         {
-            Operation = op.Name, Inputs = inputs.ToDictionary(kv => kv.Key, kv => Z.Show(kv.Value)),
+            Operation = Label(op.Name), Inputs = inputs.ToDictionary(kv => kv.Key, kv => Z.Show(kv.Value)),
             Before = ShowState(st), Trace = [.. trace],
         };
         bool refused = false;
@@ -599,7 +872,9 @@ public sealed class Checker
             return false;
         }
         ctx.After = ShowState(now);
-        var afterNames = stateVars.Select(n => n + "'").Concat(op.Outputs.Select(o => o.Name)).ToHashSet();
+        var after = heap;
+        var root = oz ? registry.Ref(obj) : null;
+        if (oz && ShowHeapChanges(before, after, root) is { Count: > 0 } changes) ctx.Objects = changes;
         if (refused)
         {
             refusals[op.Name]++;
@@ -609,7 +884,7 @@ public sealed class Checker
                 report.Fail(With(ctx, "refusal", $"{call} threw PreconditionException although the precondition of {op.Name} holds"));
                 return false;
             }
-            if (!StateEquals(now, st))
+            if (!StateEquals(now, st) || (oz && HeapChanged(before, after)))
             {
                 report.Fail(With(ctx, "refusal", $"{call} changed the state before refusing"));
                 return false;
@@ -647,10 +922,13 @@ public sealed class Checker
         ctx.Outputs = outs.ToDictionary(kv => kv.Key, kv => Z.Show(kv.Value));
         foreach (var n in omitted) ctx.Outputs[n] = "(omitted)";
         if (!CheckState(now, $"after {call}", ctx)) return false;
+        if (oz && !CheckObjects(after, root!, $"after {call}", ctx)) return false;
         var bind = new Dictionary<string, object>(inputs);
         foreach (var (k, v) in outs) bind[k] = v;
         foreach (var (k, v) in now) bind[k + "'"] = v;
+        if (oz) bind[Env.HeapAfter] = after;
         var env = preEnv.Child(bind);
+        env.Touched = [];
         foreach (var (n, v) in outs)
         {
             var t = outTypes[n];
@@ -675,8 +953,20 @@ public sealed class Checker
         }
         else if (!SafeHolds(op.Pred, env, op.Name))
         {
-            report.Fail(With(ctx, "postcondition", $"{call} does not satisfy {op.Name}", FailingConjuncts(op.Pred, env)));
+            report.Fail(With(ctx, "postcondition", $"{call} does not satisfy {Label(op.Name)}", FailingConjuncts(op.Pred, env)));
             return false;
+        }
+        if (oz)
+        {
+            // the frame: objects the operation did not apply an operation to stay put
+            var stray = before.Keys.OrderBy(r => r.N)
+                .Where(r => !r.Equals(root) && after.TryGetValue(r, out var a2) && !StateEquals(before[r], a2) && !env.Touched.Contains(r))
+                .ToList();
+            if (stray.Count > 0)
+            {
+                report.Fail(With(ctx, "frame", $"{call} changed {string.Join(", ", stray)}, but {Label(op.Name)} applies no operation to {(stray.Count == 1 ? "it" : "them")}"));
+                return false;
+            }
         }
         lastState = now;
         return true;
@@ -687,9 +977,10 @@ public sealed class Checker
     public static Report Check(Spec spec, Assembly asm, int runs = 30, int steps = 20, int seed = 0, int pool = 4) =>
         new Checker(spec, asm, pool, seed).Run(runs, steps);
 
-    public static Report CheckFile(string specPath, string implPath, int runs = 30, int steps = 20, int seed = 0, int pool = 4)
+    public static Report CheckFile(string specPath, string implPath, int runs = 30, int steps = 20, int seed = 0, int pool = 4,
+                                   string? dialect = null)
     {
-        var spec = Spec.LoadFile(specPath);
+        var spec = Spec.LoadFile(specPath, dialect);
         Assembly asm;
         try { asm = ImplLoader.Load(implPath); }
         catch (CompileException e)

@@ -8,6 +8,10 @@ public sealed class Env
     /// <summary>Given set name -> its atoms.</summary>
     public Dictionary<string, List<object>> Universe { get; }
     Dictionary<string, object> cache;
+    /// <summary>Env binding: the heap before the operation, and after it.</summary>
+    public const string HeapBefore = "@heap", HeapAfter = "@heap'";
+    /// <summary>Object-Z: objects whose promoted operation held (shared by child envs).</summary>
+    public HashSet<ObjRef>? Touched { get; set; }
 
     public Env(Spec spec, IDictionary<string, object> bindings, Dictionary<string, List<object>> universe)
     {
@@ -18,7 +22,8 @@ public sealed class Env
     {
         var b = new Dictionary<string, object>(Bindings);
         foreach (var (k, v) in extra) b[k] = v;
-        return new Env(Spec, b, Universe) { cache = cache };
+        bool newHeap = extra.ContainsKey(HeapBefore) || extra.ContainsKey(HeapAfter);
+        return new Env(Spec, b, Universe) { cache = newHeap ? [] : cache, Touched = Touched };
     }
 
     public object Lookup(string name)
@@ -33,6 +38,7 @@ public sealed class Env
         else if (Spec.FreeTypes.TryGetValue(name, out var consts)) v = new ZSet(consts);
         else if (Spec.FreeConstant(name) != null) v = name;
         else if (Spec.Defines.TryGetValue(name, out var def)) v = Evaluator.Eval(def, this);
+        else if (Spec.Classes.ContainsKey(name)) v = new ClassType(Spec, name, Bindings.GetValueOrDefault(HeapBefore) as Heap);
         else throw new UndefinedException($"unknown name '{name}'");
         cache[name] = v;
         return v;
@@ -56,6 +62,12 @@ public static class Evaluator
             case "rel":
                 try { return Rel(pred, env); }
                 catch (Exception e) when (e is UndefinedException or InvalidCastException) { return false; }
+            case "promote": return Promote(pred, env);
+            case "dist":
+            {
+                var results = BindingsFor(pred.Decls, env).Select(b => Holds(pred[0]!, env.Child(b)));
+                return pred.S == "and" ? results.All(x => x) : results.Any(x => x);
+            }
             case "schemaref": throw new UnevaluableException($"schema reference '{pred.S}' used as a predicate");
             default: throw new UnevaluableException($"not a predicate: {pred.Kind}");
         }
@@ -146,6 +158,7 @@ public static class Evaluator
             case "arrow": return new FunType(node.S!, Eval(node[0]!, env), Eval(node[1]!, env));
             case "cross": return new CrossType(node.Kids.Select(k => Eval(k!, env)).ToList());
             case "ite": return Eval(Holds(node[0]!, env) ? node[1]! : node[2]!, env);
+            case "dot": return Dot(node, env);
             default: throw new UnevaluableException($"unsupported construct '{node.Kind}'");
         }
     }
@@ -233,6 +246,10 @@ public static class Evaluator
             case "F": return new PowerType(v, finiteOnly: true);
             case "F1": return new PowerType(v, nonEmpty: true, finiteOnly: true);
             case "seq" or "seq1" or "iseq": return new SeqType(v, op);
+            case "own": return v; // containment is checked on the heap, not by membership
+            case "poly":
+                if (v is not ClassType ct) throw new UndefinedException($"poly needs a class, not {Z.Show(v)}");
+                return new ClassType(ct.Spec, ct.Cls, ct.Heap, poly: true);
             case "#":
                 if (v is ZSet s) return (long)s.Count;
                 if (v is ZSeq q) return (long)q.Count;
@@ -270,6 +287,56 @@ public static class Evaluator
             }
         }
         throw new UnevaluableException(op);
+    }
+
+    // -- Object-Z ---------------------------------------------------------------------------
+
+    static (ObjRef Ref, Dictionary<string, object> State) Deref(Node obj, Env env, bool primed)
+    {
+        if (Eval(obj, env) is not ObjRef r) throw new UndefinedException($"{Unparse.Text(obj)} is not an object");
+        if (env.Bindings.GetValueOrDefault(primed ? Env.HeapAfter : Env.HeapBefore) is not Heap heap)
+            throw new UnevaluableException("object state is not available here");
+        if (!heap.TryGetValue(r, out var st)) throw new UndefinedException($"{r} is not a live object");
+        return (r, st);
+    }
+
+    /// <summary>a.x: attribute x of the object a, before the operation; a.x' after it.</summary>
+    static object Dot(Node node, Env env)
+    {
+        bool primed = node.S!.EndsWith('\'');
+        string name = node.S.TrimEnd('\'');
+        var (r, st) = Deref(node[0]!, env, primed);
+        var cls = env.Spec.Classes[r.Cls];
+        if (!cls.IsVisible(name)) throw new UndefinedException($"{name} is not visible in class {r.Cls}");
+        if (st.TryGetValue(name, out var v)) return v;
+        if (cls.Constants.Any(c => c.Decls.Any(d => d.Name == name))) return env.Lookup(name);
+        throw new UndefinedException($"class {r.Cls} has no attribute {name}");
+    }
+
+    /// <summary>a.Op (or a.INIT): the operation of a's own class holds for a's state before and
+    /// after, with the inputs and outputs shared by name. Bool marks "only its precondition".</summary>
+    static bool Promote(Node node, Env env)
+    {
+        string op = node.S!;
+        var (r, st) = Deref(node[0]!, env, primed: false);
+        var cls = env.Spec.Classes[r.Cls];
+        var b = new Dictionary<string, object>(st);
+        if (op == "INIT")
+        {
+            foreach (var (n, v) in st) b[n + "'"] = v;
+            return Holds(cls.Init!.Pred, env.Child(b));
+        }
+        if (!cls.OpSchemas.TryGetValue(op, out var sch)) throw new UndefinedException($"class {r.Cls} has no operation {op}");
+        if (node.Bool)
+        {
+            var after = st.Keys.Select(n => n + "'").Concat(sch.Outputs.Select(o => o.Name)).ToHashSet();
+            return Holds(Checker.ExplicitPre(sch.Pred, after), env.Child(b));
+        }
+        var (_, st2) = Deref(node[0]!, env, primed: true);
+        foreach (var (n, v) in st2) b[n + "'"] = v;
+        bool ok = Holds(sch.Pred, env.Child(b));
+        if (ok) env.Touched?.Add(r);
+        return ok;
     }
 
     static object Apply(Node node, Env env)

@@ -3,10 +3,25 @@
 // boolean, child nodes (null where a part is absent) and, for binders, declarations.
 namespace ZSpec2Cs;
 
-/// <summary>A declaration item: a variable, or a schema included as S, S', Delta S or Xi S.</summary>
+/// <summary>A declaration item: a variable, a schema included as S, S', Delta S or Xi S, or
+/// an Object-Z delta list.</summary>
 public abstract record Decl;
 public sealed record VarDecl(string Name, Node Type) : Decl;
 public sealed record InclDecl(string Mode, string Schema, bool Primed) : Decl;
+/// <summary>An Object-Z delta list, Delta(x, y): the state variables an operation may change.</summary>
+public sealed record DeltaDecl(string[] Names) : Decl;
+
+/// <summary>An Object-Z operation expression: an operation of the class, a promoted
+/// operation a.Op, A and B, A [] B, a scope [D | P] @ Op, or a distributed and/[] over a set.</summary>
+public abstract record OpExpr;
+public sealed record OpRef(string Name) : OpExpr;
+public sealed record OpPromote(Node Obj, string Op) : OpExpr;
+public sealed record OpAnd(OpExpr Left, OpExpr Right) : OpExpr;
+public sealed record OpChoice(OpExpr Left, OpExpr Right) : OpExpr;
+/// <summary>A || B, A ||! B or A ;; B (Op is "||", "||!" or ";;").</summary>
+public sealed record OpCompose(string Op, OpExpr Left, OpExpr Right) : OpExpr;
+public sealed record OpScope(List<Decl> Decls, Node Pred, OpExpr Body) : OpExpr;
+public sealed record OpDist(string Q, List<Decl> Decls, OpExpr Body) : OpExpr;
 
 public sealed class Node : IEquatable<Node>
 {
@@ -51,6 +66,13 @@ public sealed class Node : IEquatable<Node>
     public static Node Arrow(string op, Node a, Node b) => new("arrow", op, kids: [a, b]);
     public static Node Ite(Node c, Node a, Node b) => new("ite", kids: [c, a, b]);
     public static Node SchemaRef(string n) => new("schemaref", n);
+    // Object-Z
+    /// <summary>a.x (attribute; S is "x" or "x'" for after the operation).</summary>
+    public static Node Dot(Node obj, string attr) => new("dot", attr, kids: [obj]);
+    /// <summary>a.Op or a.INIT; Bool marks "only its precondition".</summary>
+    public static Node Promote(Node obj, string op, bool pre = false) => new("promote", op, b: pre, kids: [obj]);
+    /// <summary>A distributed operation: 'and x : S @ Op' (S is "and") or '[] x : S @ Op'.</summary>
+    public static Node Dist(string q, Decl[] decls, Node body) => new("dist", q, kids: [body], decls: decls);
 
     /// <summary>Rebuild this node with other children and declarations (for renaming).</summary>
     public Node With(Node?[] kids, Decl[]? decls = null) => new(Kind, S, Num, Bool, kids, decls ?? Decls);
@@ -90,7 +112,13 @@ public sealed class Node : IEquatable<Node>
         if (Kind == "num") parts.Add(Num.ToString());
         if (Kind == "bool") parts.Add(Bool ? "true" : "false");
         foreach (var d in Decls)
-            parts.Add(d is VarDecl v ? $"[{v.Name} : {v.Type.Dump()}]" : $"[{((InclDecl)d).Schema}]");
+            parts.Add(d switch
+            {
+                VarDecl v => $"[{v.Name} : {v.Type.Dump()}]",
+                InclDecl inc => $"[{inc.Schema}]",
+                DeltaDecl dl => $"[Delta({string.Join(", ", dl.Names)})]",
+                _ => "[?]",
+            });
         foreach (var k in Kids) parts.Add(k?.Dump() ?? "-");
         return "(" + string.Join(" ", parts) + ")";
     }

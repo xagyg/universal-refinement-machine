@@ -118,3 +118,23 @@ def test_no_driver_no_main(tmp_path):
     rep = generate(EX / "bounded_queue.z", tmp_path / "q.py", client=client,
                    log=lambda m: None, max_rounds=1)
     assert rep["ok"] and "main()" not in client.requests[0]["messages"][0]["content"]
+
+
+def test_objectz_prompt_and_repair(tmp_path):
+    bad = (HERE / "impls" / "bank_partial_transfer.py").read_text()
+    good = (HERE / "impls" / "bank_good.py").read_text()
+    client = FakeClient([bad, good])
+    out = tmp_path / "bank.py"
+    logs = []
+    rep = generate(EX / "bank.oz", out, client=client, log=logs.append)
+    assert rep["ok"] and rep["rounds"] == 2
+    assert (tmp_path / "bank.oz").exists()
+    first = client.requests[0]["messages"][0]["content"]
+    assert "Object-Z specification" in first and "Object-Z rules" in first
+    assert "class Savings(Account):" in first
+    assert "def transfer(self, from_, to, amt)" in first
+    assert "Bank.Transfer: explicit precondition" in first
+    repair = client.requests[1]["messages"][-1]["content"]
+    assert "changed the state before refusing" in repair
+    passed = [m for m in logs if "PASS" in m]
+    assert passed and "(0 steps" not in passed[0]

@@ -17,8 +17,9 @@ namespace ZSpec2Cs;
 public static class Interop
 {
     /// <summary>Convert an implementation's value to a Z value.</summary>
-    public static object? FromClr(object? v, Func<string, string>? enumName = null)
+    public static object? FromClr(object? v, Func<string, string>? enumName = null, Func<object, ObjRef?>? objRef = null)
     {
+        if (v != null && objRef?.Invoke(v) is { } r) return r;
         switch (v)
         {
             case null: return null;
@@ -34,18 +35,18 @@ public static class Interop
         }
         var t = v.GetType();
         if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(KeyValuePair<,>))
-            return new ZTuple(FromClr(t.GetProperty("Key")!.GetValue(v), enumName)!, FromClr(t.GetProperty("Value")!.GetValue(v), enumName)!);
+            return new ZTuple(FromClr(t.GetProperty("Key")!.GetValue(v), enumName, objRef)!, FromClr(t.GetProperty("Value")!.GetValue(v), enumName, objRef)!);
         if (v is ITuple tup)
-            return new ZTuple(Enumerable.Range(0, tup.Length).Select(i => FromClr(tup[i], enumName)!).ToArray());
+            return new ZTuple(Enumerable.Range(0, tup.Length).Select(i => FromClr(tup[i], enumName, objRef)!).ToArray());
         if (v is IDictionary d)
         {
             var pairs = new List<object>();
-            foreach (DictionaryEntry e in d) pairs.Add(new ZTuple(FromClr(e.Key, enumName)!, FromClr(e.Value, enumName)!));
+            foreach (DictionaryEntry e in d) pairs.Add(new ZTuple(FromClr(e.Key, enumName, objRef)!, FromClr(e.Value, enumName, objRef)!));
             return new ZSet(pairs);
         }
         if (v is IEnumerable en)
         {
-            var items = en.Cast<object?>().Select(x => FromClr(x, enumName)!);
+            var items = en.Cast<object?>().Select(x => FromClr(x, enumName, objRef)!);
             return IsSetType(t) ? new ZSet(items) : new ZSeq(items);
         }
         return v;
@@ -60,6 +61,7 @@ public static class Interop
     public static object? ToClr(object? v, Type target, object? zty = null)
     {
         if (v == null) return null;
+        if (v is ObjRef r) return r.Obj;
         var under = Nullable.GetUnderlyingType(target);
         if (under != null) target = under;
 

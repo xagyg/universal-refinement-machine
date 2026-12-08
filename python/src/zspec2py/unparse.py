@@ -62,6 +62,12 @@ def unparse(n) -> str:
         return f"(if {unparse(n[1])} then {unparse(n[2])} else {unparse(n[3])})"
     if k == "schemaref":
         return n[1]
+    if k == "dot":
+        return f"{unparse(n[1])}.{n[2]}"
+    if k == "promote":
+        return ("pre " if n[3] else "") + f"{unparse(n[1])}.{n[2]}"
+    if k == "dist":
+        return f"({n[1]} {decls_text(n[2])} @ {unparse(n[3])})"
     return repr(n)
 
 

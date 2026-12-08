@@ -7,16 +7,20 @@ public static class Program
         zspec2cs: turn ASCII Z specifications into checked C#.
 
         usage:
-          zspec2cs parse    <spec.z>
+          zspec2cs parse    <spec.z> [--dialect z|objectz]
           zspec2cs check    <spec.z> <impl.cs | folder> [--runs N] [--steps N] [--seed N] [--pool N] [--json]
+                            [--dialect z|objectz]
           zspec2cs generate <spec.z> [-o <folder>] [--backend claude|ollama] [--model M]
                             [--ollama-url URL] [--num-ctx N] [--effort low|medium|high|xhigh|max]
-                            [--rounds N] [--runs N] [--steps N] [--seed N]
+                            [--rounds N] [--runs N] [--steps N] [--seed N] [--dialect z|objectz]
 
         parse     show the state, Init, operations and the C# interface the spec implies
         check     compile a C# implementation and check it against the spec
         generate  write a C# implementation with an LLM (Claude by default, or local Ollama),
                   check it, and repair it until it passes
+
+        --dialect  the spec language: objectz for Object-Z classes; the default is objectz
+                   for .oz files and z otherwise
         """;
 
     public static int Main(string[] argv)
@@ -60,7 +64,7 @@ public static class Program
     static int Parse(Args a)
     {
         a.Need(1, "parse <spec.z>");
-        var spec = Spec.LoadFile(a.Pos[0]);
+        var spec = Spec.LoadFile(a.Pos[0], a.Dialect());
         Console.WriteLine($"given sets: {(spec.Given.Count > 0 ? string.Join(", ", spec.Given) : "-")}");
         foreach (var (ft, cs) in spec.FreeTypes) Console.WriteLine($"free type {ft}: {string.Join(" | ", cs)}");
         Console.WriteLine($"state: {spec.State?.Name ?? "-"}");
@@ -80,7 +84,7 @@ public static class Program
     {
         a.Need(2, "check <spec.z> <impl.cs | folder>");
         var rep = Checker.CheckFile(a.Pos[0], a.Pos[1], runs: a.Int("runs", 40), steps: a.Int("steps", 25),
-                                    seed: a.Int("seed", 0), pool: a.Int("pool", 4));
+                                    seed: a.Int("seed", 0), pool: a.Int("pool", 4), dialect: a.Dialect());
         Console.WriteLine(a.Flag("json") ? rep.ToJson() : rep.Summary());
         return rep.Ok ? 0 : 1;
     }
@@ -98,7 +102,7 @@ public static class Program
             _ => throw new ArgumentException($"--backend must be claude or ollama, not '{backendName}'"),
         };
         var rep = Generator.Generate(specPath, outDir, backend, maxRounds: a.Int("rounds", 4), runs: a.Int("runs", 40),
-                                     steps: a.Int("steps", 25), seed: a.Int("seed", 0));
+                                     steps: a.Int("steps", 25), seed: a.Int("seed", 0), dialect: a.Dialect());
         string status = rep.Ok ? "PASSES" : "still FAILS";
         Console.WriteLine($"{outDir} {status} the spec after {rep.Rounds} round(s); re-check: zspec2cs check {specPath} {outDir}");
         return rep.Ok ? 0 : 1;
@@ -149,6 +153,10 @@ sealed class Args
         if (opts.GetValueOrDefault(name) is not { } s) return dflt;
         return int.TryParse(s, out int v) ? v : throw new ArgumentException($"--{name} needs a number, not '{s}'");
     }
+
+    /// <summary>--dialect z|objectz, or null to decide by the file's extension.</summary>
+    public string? Dialect() =>
+        Str("dialect") is { } d ? (Spec.Dialects.Contains(d) ? d : throw new ArgumentException("--dialect must be z or objectz")) : null;
 
     public string Choice(string name, string dflt, params string[] allowed)
     {

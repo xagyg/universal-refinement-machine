@@ -15,6 +15,8 @@ def main(argv=None):
 
     p = sub.add_parser("parse", help="parse a spec and show the interface it implies")
     p.add_argument("spec")
+    p.add_argument("--dialect", choices=["z", "objectz"],
+                   help="spec language (default: objectz for .oz files, else z)")
 
     c = sub.add_parser("check", help="check a Python implementation against a spec")
     c.add_argument("spec")
@@ -24,6 +26,8 @@ def main(argv=None):
     c.add_argument("--seed", type=int, default=0)
     c.add_argument("--pool", type=int, default=4, help="atoms per given set")
     c.add_argument("--json", action="store_true")
+    c.add_argument("--dialect", choices=["z", "objectz"],
+                   help="spec language (default: objectz for .oz files, else z)")
 
     g = sub.add_parser("generate", help="write a Python implementation with an LLM")
     g.add_argument("--backend", default="claude", choices=["claude", "ollama"])
@@ -40,13 +44,15 @@ def main(argv=None):
     g.add_argument("--runs", type=int, default=40)
     g.add_argument("--steps", type=int, default=25)
     g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--dialect", choices=["z", "objectz"],
+                   help="spec language (default: objectz for .oz files, else z)")
 
     a = ap.parse_args(argv)
     try:
         if a.cmd == "parse":
             from .generator import interface_text, precondition_notes
-            from .spec import load_spec
-            spec = load_spec(Path(a.spec).read_text(encoding="utf-8"))
+            from .spec import load_spec_file
+            spec = load_spec_file(a.spec, a.dialect)
             print(f"given sets: {', '.join(spec.given) or '-'}")
             for ft, cs in spec.freetypes.items():
                 print(f"free type {ft}: {' | '.join(cs)}")
@@ -63,7 +69,7 @@ def main(argv=None):
         if a.cmd == "check":
             from .checker import check_file
             rep = check_file(a.spec, a.impl, runs=a.runs, steps=a.steps, seed=a.seed,
-                             pool=a.pool)
+                             pool=a.pool, dialect=a.dialect)
             print(rep.to_json() if a.json else rep.summary())
             return 0 if rep.ok else 1
         if a.cmd == "generate":
@@ -74,7 +80,7 @@ def main(argv=None):
             else:
                 backend = ClaudeBackend(model=a.model or MODEL, effort=a.effort)
             rep = generate(a.spec, out, max_rounds=a.rounds, runs=a.runs, steps=a.steps,
-                           seed=a.seed, backend=backend,
+                           seed=a.seed, backend=backend, dialect=a.dialect,
                            log=lambda m: print(m, file=sys.stderr))
             status = "PASSES" if rep.get("ok") else "still FAILS"
             print(f"{out} {status} the spec after {rep['rounds']} round(s); "

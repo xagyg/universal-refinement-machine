@@ -144,4 +144,23 @@ public class GeneratorTests
         Assert.Contains("public static class Constants", q);
         Assert.Contains("public void Join(string x)", q);
     }
+
+    [Fact]
+    public void ObjectZPromptAndRepair()
+    {
+        var backend = new FakeBackend([Impl("bank_partial_transfer.cs"), Impl("bank_good.cs")]);
+        var outDir = Path.Combine(Paths.TempDir(), "bank");
+        var logs = new List<string>();
+        var rep = Generator.Generate(Paths.Example("bank.oz"), outDir, backend, log: logs.Add);
+        Assert.True(rep.Ok, rep.Summary());
+        Assert.Equal(2, rep.Rounds);
+        var first = backend.Requests[0][0].Content;
+        Assert.Contains("Object-Z specification", first);
+        Assert.Contains("Object-Z rules", first);
+        Assert.Contains("public class Savings : Account", first);
+        Assert.Contains("Bank.Transfer: explicit precondition", first);
+        Assert.Contains("changed the state before refusing", backend.Requests[1][^1].Content);
+        var passed = logs.First(m => m.Contains("PASS"));
+        Assert.DoesNotContain("(0 steps", passed);
+    }
 }
