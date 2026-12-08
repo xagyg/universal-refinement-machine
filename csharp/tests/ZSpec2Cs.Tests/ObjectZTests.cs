@@ -1,5 +1,5 @@
-// Object-Z dialect: class parsing and the class model (docs/object-z.md, steps 1-2), and
-// objects with the heap-based checker (steps 3-4).
+// Object-Z dialect: class parsing and the class model, objects and the heap-based
+// checker, and the operators ||, ||! and ;;.
 namespace ZSpec2Cs.Tests;
 
 public class ObjectZTests
@@ -312,7 +312,7 @@ public class ObjectZTests
     public void BoxSchemasStillWorkInObjectZFiles() =>
         Assert.Equal(["x"], Oz("+-- Pt ---\n| x : N\n+--\nclass C { state { Pt } INIT { x = 0 } }").State!.VarNames);
 
-    // -- objects (docs/object-z.md, steps 3-4) ------------------------------------------
+    // -- objects -----------------------------------------------------------------------
 
     [Theory]
     [InlineData("bank_good.cs", true, null)]

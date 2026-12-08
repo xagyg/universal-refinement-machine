@@ -1,5 +1,5 @@
-"""Object-Z dialect (docs/object-z.md): class parsing and the class model, objects and the
-heap-based checker, and the operators ||, ||! and ;;."""
+"""Object-Z dialect: class parsing and the class model, objects and the heap-based
+checker, and the operators ||, ||! and ;;."""
 from pathlib import Path
 
 import pytest
@@ -285,7 +285,7 @@ def test_box_schemas_still_work_in_objectz_files():
     assert spec.state.var_names == ["x"]
 
 
-# -- objects (docs/object-z.md, steps 3-4) -------------------------------------------
+# -- objects -------------------------------------------------------------------------
 
 @pytest.mark.parametrize("impl,ok,kind", [
     ("bank_good.py", True, None),

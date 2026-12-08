@@ -94,42 +94,5 @@ A quantifier's body stops at the end of its line; put it in parentheses to span 
 ## Object-Z
 
 A `.oz` file, or any spec read with `--dialect objectz`, can also hold Object-Z classes
-in brace style:
-
-```
-class Queue {
-  visible (items, INIT, Join)
-  capacity : N1 | capacity <= 5
-  state { items : seq ITEM | #items <= capacity }
-  INIT { items = <> }
-  op Join { Delta(items); x? : ITEM | #items < capacity; items' = items ^ <x?> }
-}
-```
-
-Classes are written only in this brace form; a `+==` box class is an error. Box
-syntax still works for plain Z schemas in `.oz` files.
-
-A class can refer to objects of other classes: `a : C` (exactly `C`), `a : poly C` (`C`
-or a subclass) and `a : own C` (owned by this object and nothing else), also inside
-`F`, `P` and `seq`. `a.x` is an attribute of `a` (`a.x'` after the operation), `a.INIT`
-says `a` is in its initial state, and `a.Op` applies `a`'s operation `Op`:
-
-```
-Transfer == [from?, to? : poly Account | from? in accts; to? in accts; from? /= to?]
-              @ (from?.Withdraw and to?.Deposit)
-PayAll == and a : accts @ a.Deposit
-```
-
-Operations can also be combined with `A [] B` (whichever is enabled), `A || B` (together,
-with an output `x!` of one passed to the input `x?` of the other and hidden), `A ||! B`
-(the same, but `x!` stays an output) and `A ;; B` (one after the other, with `A`'s `x!`
-passed to `B`'s `x?`). `and` binds tightest, then `||` and `||!`, then `[]`, then `;;`.
-
-```
-Diagonal == Mark || Align
-Hop == Move ;; Move
-```
-
-[`examples/bank.oz`](../examples/bank.oz) and [`examples/shapes.oz`](../examples/shapes.oz)
-are complete examples.
-[object-z.md](object-z.md) has the design and what is supported so far.
+in brace style. [object-z.md](object-z.md) covers the class syntax, objects and the
+operation operators, the code classes become, and what the checker checks for objects.
