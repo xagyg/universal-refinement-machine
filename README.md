@@ -15,8 +15,8 @@ own predicates, and send any counterexample back to the model until the code pas
 ## Layout
 
 ```
-examples/     the shared .z specs both implementations are tested against
-docs/         language.md: the one reference for the ASCII Z dialect
+examples/     the shared .z (Z) and .oz (Object-Z) specs both implementations are tested against
+docs/         language.md: the ASCII Z dialect; object-z.md: Object-Z classes
 python/       zspec2py (src/, tests/, pyproject.toml)
 csharp/       zspec2cs (src/, tests/, zspec2cs.sln)
 ```
@@ -43,6 +43,8 @@ the shape of the generated code.
 
 [docs/language.md](docs/language.md) covers box and brace schemas, the `---` and `|`
 dividers, paragraphs, and the ASCII operator table. Not-equals is only `/=`.
+[docs/object-z.md](docs/object-z.md) covers Object-Z classes in `.oz` files: the
+syntax, the code they become, and what the checker checks for objects.
 
 ## Cite
 
