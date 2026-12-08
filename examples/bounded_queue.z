@@ -1,0 +1,46 @@
+-- A bounded FIFO queue. Join and Leave are partial operations: an
+-- implementation raises PreconditionError when their precondition fails.
+
+[ITEM]
+
++--
+| capacity : N1
+|---
+| capacity <= 5
++--
+
++-- Queue ---
+| items : seq ITEM
+|---
+| #items <= capacity
++--
+
++-- InitQueue ---
+| Queue'
+|---
+| items' = <>
++--
+
++-- Join ---
+| Delta Queue
+| x? : ITEM
+|---
+| #items < capacity
+| items' = items ^ <x?>
++--
+
++-- Leave ---
+| Delta Queue
+| x! : ITEM
+|---
+| items /= <>
+| x! = head items
+| items' = tail items
++--
+
++-- Size ---
+| Xi Queue
+| n! : N
+|---
+| n! = #items
++--

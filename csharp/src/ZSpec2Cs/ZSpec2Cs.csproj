@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>zspec2cs</AssemblyName>
+    <RootNamespace>ZSpec2Cs</RootNamespace>
+    <Version>0.1.0</Version>
+    <Description>Turn ASCII Z specifications into C# programs that are checked against the spec (Claude or local Ollama)</Description>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>zspec2cs</ToolCommandName>
+    <PackageId>zspec2cs</PackageId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Anthropic" Version="13.17.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ZSpec2Cs.Tests" />
+  </ItemGroup>
+
+</Project>

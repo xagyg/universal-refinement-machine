@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zspec2py"
+version = "0.1.0"
+description = "Turn ASCII Z specifications into Python programs that are checked against the spec (Claude or local Ollama)"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+claude = ["anthropic>=2.17"]
+test = ["pytest"]
+
+[project.scripts]
+zspec2py = "zspec2py.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

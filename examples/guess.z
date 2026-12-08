@@ -1,0 +1,33 @@
+RESULT ::= tooLow | tooHigh | correct
+
++-- Game ---
+| secret : N
+| guesses : N
+| won : BOOL
+|---
+| 1 <= secret <= 100
++---
+
++-- InitGame ---
+| Game'
+| s? : N
+|---
+| 1 <= s? <= 100
+| secret' = s?
+| guesses' = 0
+| won' = FALSE
++---
+
++-- Guess ---
+| Delta Game
+| g? : N
+| r! : RESULT
+|---
+| won = FALSE
+| 1 <= g? <= 100
+| secret' = secret
+| guesses' = guesses + 1
+| (g? < secret and r! = tooLow and won' = FALSE) or
+| (g? > secret and r! = tooHigh and won' = FALSE) or
+| (g? = secret and r! = correct and won' = TRUE)
++---

@@ -1,0 +1,68 @@
+-- The Birthday Book (after Spivey, "The Z Notation"), in zspec2py ASCII Z.
+
+[NAME, DATE]
+
+REPORT ::= ok | already_known | not_known
+
++-- BirthdayBook ---
+| known : P NAME
+| birthday : NAME -+> DATE
+|---
+| known = dom birthday
++--
+
++-- InitBirthdayBook ---
+| BirthdayBook'
+|---
+| known' = {}
++--
+
++-- AddBirthday ---
+| Delta BirthdayBook
+| name? : NAME
+| date? : DATE
+|---
+| name? notin known
+| birthday' = birthday union {name? |-> date?}
++--
+
++-- FindBirthday ---
+| Xi BirthdayBook
+| name? : NAME
+| date! : DATE
+|---
+| name? in known
+| date! = birthday(name?)
++--
+
++-- Remind ---
+| Xi BirthdayBook
+| today? : DATE
+| cards! : P NAME
+|---
+| cards! = {n : known | birthday(n) = today?}
++--
+
+Success == [ result! : REPORT | result! = ok ]
+
++-- AlreadyKnown ---
+| Xi BirthdayBook
+| name? : NAME
+| result! : REPORT
+|---
+| name? in known
+| result! = already_known
++--
+
++-- NotKnown ---
+| Xi BirthdayBook
+| name? : NAME
+| result! : REPORT
+|---
+| name? notin known
+| result! = not_known
++--
+
+RAddBirthday == (AddBirthday and Success) or AlreadyKnown
+RFindBirthday == (FindBirthday and Success) or NotKnown
+RRemind == Remind and Success

@@ -1,0 +1,36 @@
+-- The guessing game (guess.z) in brace style. Box and brace schemas can be
+-- mixed in one file; the divider is --- or |.
+
+RESULT ::= tooLow | tooHigh | correct
+
+schema Game {
+  secret : N
+  guesses : N
+  won : BOOL
+  ---
+  1 <= secret <= 100
+}
+
+schema InitGame {
+  Game'
+  s? : N
+  ---
+  1 <= s? <= 100
+  secret' = s?
+  guesses' = 0
+  won' = FALSE
+}
+
+schema Guess {
+  Delta Game
+  g? : N
+  r! : RESULT
+  ---
+  won = FALSE
+  1 <= g? <= 100
+  secret' = secret
+  guesses' = guesses + 1
+  (g? < secret and r! = tooLow and won' = FALSE) or
+  (g? > secret and r! = tooHigh and won' = FALSE) or
+  (g? = secret and r! = correct and won' = TRUE)
+}

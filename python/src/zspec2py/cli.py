@@ -1,0 +1,86 @@
+"""Command line: zspec2py parse|check|generate."""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from .lexer import ZSyntaxError
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="zspec2py",
+                                 description="Turn ASCII Z specifications into checked Python.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("parse", help="parse a spec and show the interface it implies")
+    p.add_argument("spec")
+
+    c = sub.add_parser("check", help="check a Python implementation against a spec")
+    c.add_argument("spec")
+    c.add_argument("impl")
+    c.add_argument("--runs", type=int, default=40)
+    c.add_argument("--steps", type=int, default=25)
+    c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--pool", type=int, default=4, help="atoms per given set")
+    c.add_argument("--json", action="store_true")
+
+    g = sub.add_parser("generate", help="write a Python implementation with an LLM")
+    g.add_argument("--backend", default="claude", choices=["claude", "ollama"])
+    g.add_argument("--model", help="model name (default: claude-opus-5-5, or qwen3-coder "
+                                    "for ollama)")
+    g.add_argument("--ollama-url", help="Ollama server (default: $OLLAMA_HOST or "
+                                        "http://localhost:11434)")
+    g.add_argument("--num-ctx", type=int, default=32768,
+                   help="Ollama context window in tokens (default 32768)")
+    g.add_argument("spec")
+    g.add_argument("-o", "--out", help="output .py path (default: next to the spec)")
+    g.add_argument("--rounds", type=int, default=4, help="max generate/repair rounds")
+    g.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
+    g.add_argument("--runs", type=int, default=40)
+    g.add_argument("--steps", type=int, default=25)
+    g.add_argument("--seed", type=int, default=0)
+
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "parse":
+            from .generator import interface_text, precondition_notes
+            from .spec import load_spec
+            spec = load_spec(Path(a.spec).read_text(encoding="utf-8"))
+            print(f"given sets: {', '.join(spec.given) or '-'}")
+            for ft, cs in spec.freetypes.items():
+                print(f"free type {ft}: {' | '.join(cs)}")
+            print(f"state: {spec.state.name if spec.state else '-'}")
+            print(f"init:  {spec.init.name if spec.init else '-'}")
+            print(f"operations: {', '.join(o.name for o in spec.operations) or '-'}")
+            if spec.driver:
+                print("driver: " + spec.driver.replace("\n", "\n        "))
+            print()
+            if spec.state:
+                print(interface_text(spec))
+                print("\npreconditions:\n" + precondition_notes(spec))
+            return 0
+        if a.cmd == "check":
+            from .checker import check_file
+            rep = check_file(a.spec, a.impl, runs=a.runs, steps=a.steps, seed=a.seed,
+                             pool=a.pool)
+            print(rep.to_json() if a.json else rep.summary())
+            return 0 if rep.ok else 1
+        if a.cmd == "generate":
+            from .generator import MODEL, ClaudeBackend, OllamaBackend, generate
+            out = Path(a.out) if a.out else Path(a.spec).with_suffix(".py")
+            if a.backend == "ollama":
+                backend = OllamaBackend(a.model or "qwen3-coder", a.ollama_url, a.num_ctx)
+            else:
+                backend = ClaudeBackend(model=a.model or MODEL, effort=a.effort)
+            rep = generate(a.spec, out, max_rounds=a.rounds, runs=a.runs, steps=a.steps,
+                           seed=a.seed, backend=backend,
+                           log=lambda m: print(m, file=sys.stderr))
+            status = "PASSES" if rep.get("ok") else "still FAILS"
+            print(f"{out} {status} the spec after {rep['rounds']} round(s); "
+                  f"test: {out.with_name('test_' + out.name)}")
+            return 0 if rep.get("ok") else 1
+    except ZSyntaxError as e:
+        print(f"syntax error: {e}", file=sys.stderr)
+        return 2
+    return 0

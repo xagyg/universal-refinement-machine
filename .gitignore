@@ -1,0 +1,58 @@
+# ---- Python ----
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+*.whl
+
+# Tests and tooling
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets
+.env
+.env.*
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+
+# ---- C# ----
+# Build output
+bin/
+obj/
+*.nupkg
+nupkg/
+
+# Tests and tooling
+TestResults/
+*.trx
+coverage*.json
+coverage*.xml
+
+# IDEs
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+
+# Generated code from generate -o out/...
+out/

@@ -1,0 +1,703 @@
+// Conformance checker: drives a C# implementation with random operation sequences and
+// checks every step against the Z specification.
+//
+// Per step it checks
+//   * the abstract state satisfies the state schema (declarations + invariant)
+//   * if the operation returned normally: the operation schema's predicate holds
+//     for (before state, inputs, after state, outputs)
+//   * if it threw PreconditionException: the operation's explicit precondition is
+//     false, and the state was left unchanged
+// Init is checked against the initial state.
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace ZSpec2Cs;
+
+public sealed class Failure
+{
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
+    [JsonPropertyName("operation")] public string? Operation { get; set; }
+    [JsonPropertyName("inputs")] public Dictionary<string, string>? Inputs { get; set; }
+    [JsonPropertyName("before")] public Dictionary<string, string>? Before { get; set; }
+    [JsonPropertyName("after")] public Dictionary<string, string>? After { get; set; }
+    [JsonPropertyName("outputs")] public Dictionary<string, string>? Outputs { get; set; }
+    [JsonPropertyName("failed")] public List<string>? Failed { get; set; }
+    [JsonPropertyName("trace")] public List<string>? Trace { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+public sealed class Stats
+{
+    [JsonPropertyName("runs")] public int Runs { get; set; }
+    [JsonPropertyName("steps_checked")] public int StepsChecked { get; set; }
+    [JsonPropertyName("calls")] public Dictionary<string, int> Calls { get; set; } = [];
+    [JsonPropertyName("refusals")] public Dictionary<string, int> Refusals { get; set; } = [];
+}
+
+public sealed class Report
+{
+    static readonly JsonSerializerOptions Json = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    [JsonPropertyName("ok")] public bool Ok { get; set; } = true;
+    [JsonPropertyName("failures")] public List<Failure> Failures { get; set; } = [];
+    [JsonPropertyName("warnings")] public List<string> Warnings { get; set; } = [];
+    [JsonPropertyName("stats")] public Stats? Stats { get; set; }
+    /// <summary>Generate/repair rounds used (set by the generator).</summary>
+    [JsonPropertyName("rounds")] public int? Rounds { get; set; }
+
+    public void Fail(Failure f)
+    {
+        Ok = false;
+        if (Failures.Any(x => x.Kind == f.Kind && x.Operation == f.Operation)) return;
+        Failures.Add(f);
+    }
+
+    public void Warn(string msg)
+    {
+        if (!Warnings.Contains(msg)) Warnings.Add(msg);
+    }
+
+    public string Summary()
+    {
+        var lines = new List<string> { Ok ? "PASS" : $"FAIL ({Failures.Count} problem(s))" };
+        if (Stats != null)
+        {
+            lines.Add($"  runs: {Stats.Runs}");
+            lines.Add($"  steps_checked: {Stats.StepsChecked}");
+            lines.Add($"  calls: {Fmt(Stats.Calls)}");
+            lines.Add($"  refusals: {Fmt(Stats.Refusals)}");
+        }
+        foreach (var f in Failures)
+        {
+            lines.Add($"- [{f.Kind}] {f.Message}");
+            void Add(string key, object? val)
+            {
+                switch (val)
+                {
+                    case null: return;
+                    case List<string> l when l.Count == 0: return;
+                    case Dictionary<string, string> d when d.Count == 0: return;
+                    case List<string> l: lines.Add($"    {key}: {string.Join("\n      ", l)}"); return;
+                    case Dictionary<string, string> d: lines.Add($"    {key}: {Fmt(d)}"); return;
+                    default: lines.Add($"    {key}: {val}"); return;
+                }
+            }
+            Add("operation", f.Operation); Add("inputs", f.Inputs); Add("before", f.Before);
+            Add("after", f.After); Add("outputs", f.Outputs); Add("failed", f.Failed);
+            Add("trace", f.Trace); Add("error", f.Error);
+        }
+        foreach (var w in Warnings) lines.Add($"! {w}");
+        return string.Join("\n", lines);
+    }
+
+    static string Fmt<T>(Dictionary<string, T> d) => "{" + string.Join(", ", d.Select(kv => $"{kv.Key}: {kv.Value}")) + "}";
+
+    public string ToJson() => JsonSerializer.Serialize(this, Json);
+    public static Report FromJson(string json) => JsonSerializer.Deserialize<Report>(json, Json)!;
+
+    /// <summary>The first failures as JSON, for repair prompts.</summary>
+    public string FailuresJson(int n) => JsonSerializer.Serialize(Failures.Take(n).ToList(), Json);
+}
+
+public sealed class Checker
+{
+    readonly Spec spec;
+    readonly Assembly asm;
+    readonly Random rng;
+    readonly Dictionary<string, List<object>> universe;
+    readonly Report report = new();
+    readonly List<string> stateVars;
+    readonly Type? refusal;
+    Dictionary<string, object> consts = [];
+    Dictionary<string, object> lastState = [];
+
+    public Checker(Spec spec, Assembly asm, int pool = 4, int seed = 0)
+    {
+        if (spec.State == null) throw new ArgumentException("the spec has no state schema (no operation uses Delta or Xi)");
+        this.spec = spec;
+        this.asm = asm;
+        rng = new Random(seed);
+        universe = spec.Given.ToDictionary(g => g, g => Enumerable.Range(1, pool).Select(i => (object)$"{g}_{i}").ToList());
+        stateVars = spec.State.VarNames;
+        refusal = FindType("PreconditionException") is { } t && typeof(Exception).IsAssignableFrom(t) ? t : null;
+    }
+
+    Type? FindType(string name)
+    {
+        Type[] types;
+        try { types = asm.GetTypes(); }
+        catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
+        return types.Where(t => t.Name == name).OrderBy(t => t.IsNested).FirstOrDefault();
+    }
+
+    Env MakeEnv(IDictionary<string, object> bindings)
+    {
+        var b = new Dictionary<string, object>(consts);
+        foreach (var (k, v) in bindings) b[k] = v;
+        return new Env(spec, b, universe);
+    }
+
+    /// <summary>Convert an implementation value; enum members match free-type constants
+    /// regardless of case (Result.TooLow is tooLow).</summary>
+    object? FromClr(object? v) => Interop.FromClr(v, name =>
+        spec.FreeTypes.Values.SelectMany(c => c).FirstOrDefault(c => string.Equals(c, name, StringComparison.OrdinalIgnoreCase)) ?? name);
+
+    // -- helpers ------------------------------------------------------------------------------
+
+    static readonly Node TrueNode = Node.True;
+
+    /// <summary>Over-approximate the precondition: drop atoms mentioning after-state or
+    /// outputs (and any atom listed in drop).</summary>
+    public static Node ExplicitPre(Node pred, IReadOnlySet<string> afterNames, IReadOnlyCollection<Node>? drop = null)
+    {
+        if (pred.Kind is "and" or "or")
+        {
+            var a = ExplicitPre(pred[0]!, afterNames, drop);
+            var b = ExplicitPre(pred[1]!, afterNames, drop);
+            if (pred.Kind == "and") return a.IsTrue ? b : b.IsTrue ? a : Node.And(a, b);
+            return a.IsTrue || b.IsTrue ? TrueNode : Node.Or(a, b);
+        }
+        if ((drop != null && drop.Contains(pred)) || Ast.FreeNames(pred).Overlaps(afterNames)) return TrueNode;
+        return pred;
+    }
+
+    public static List<string> FailingConjuncts(Node pred, Env env, int limit = 6)
+    {
+        if (pred.Kind == "or")
+            return [.. new[] { pred[0]!, pred[1]! }.Select(side =>
+                "one alternative fails at: " + string.Join("; ", FailingConjuncts(side, env, limit)))];
+        var bad = new List<string>();
+        foreach (var c in Ast.Conjuncts(pred))
+        {
+            try
+            {
+                if (!Evaluator.Holds(c, env)) bad.Add(Unparse.Text(c));
+            }
+            catch (Exception e) when (e is UnevaluableException or UndefinedException)
+            {
+                bad.Add($"{Unparse.Text(c)}  (could not evaluate: {e.Message})");
+            }
+            if (bad.Count >= limit) break;
+        }
+        return bad;
+    }
+
+    string? GivenSetHint(Node ty)
+    {
+        if (ty.Kind == "name" && ty.S == spec.BoolType)
+            return $"{ty.S} values must be C# booleans: TRUE is true, FALSE is false";
+        if (ty.Kind == "name" && spec.Given.Contains(ty.S!))
+            return $"{ty.S} is a given set: its elements are opaque, so a program cannot make " +
+                   "one up; it can only return elements it received as inputs or stored in " +
+                   "the state. If this case of the schema does not constrain the output, " +
+                   "leave the key out (or set it to null) instead of inventing a value.";
+        return null;
+    }
+
+    static Dictionary<string, string> ShowState(Dictionary<string, object> d) => d.ToDictionary(kv => kv.Key, kv => Z.Show(kv.Value));
+
+    static bool StateEquals(Dictionary<string, object> a, Dictionary<string, object> b) =>
+        a.Count == b.Count && a.All(kv => b.TryGetValue(kv.Key, out var v) && Z.Eq(kv.Value, v));
+
+    // -- constants ------------------------------------------------------------------------------
+
+    bool SetupConstants()
+    {
+        if (spec.Constants.Count == 0) return true;
+        var holder = FindType("Constants");
+        if (holder == null)
+        {
+            report.Fail(new Failure
+            {
+                Kind = "constants",
+                Message = "the implementation must define a static class Constants with a public static field or property for: "
+                          + string.Join(", ", spec.Constants.Select(c => c.Name)),
+            });
+            return false;
+        }
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase;
+        var env0 = MakeEnv(new Dictionary<string, object>());
+        foreach (var (decls, pred) in spec.AxDefs)
+        {
+            foreach (var (n, _) in decls)
+            {
+                object? raw;
+                var f = holder.GetField(n, flags);
+                var p = holder.GetProperty(n, flags);
+                if (f != null) raw = f.GetValue(null);
+                else if (p != null) raw = p.GetValue(null);
+                else
+                {
+                    report.Fail(new Failure { Kind = "constants", Message = $"Constants is missing '{n}'" });
+                    return false;
+                }
+                consts[n] = FromClr(raw)!;
+            }
+            var env = MakeEnv(new Dictionary<string, object>());
+            foreach (var (n, t) in decls)
+                if (!IsMember(consts[n], t, env))
+                    report.Fail(new Failure { Kind = "constants", Message = $"constant {n} = {Z.Show(consts[n])} is not in {Unparse.Text(t)}" });
+            if (!SafeHolds(pred, env, "axiomatic definition"))
+                report.Fail(new Failure { Kind = "constants", Message = "constants violate the axiomatic definition", Failed = FailingConjuncts(pred, env) });
+        }
+        return report.Ok;
+    }
+
+    // -- predicates with warnings -------------------------------------------------------------
+
+    bool IsMember(object v, Node ty, Env env)
+    {
+        try { return Z.Member(v, Evaluator.Eval(ty, env)); }
+        catch (UnevaluableException e) { report.Warn($"could not check type {Unparse.Text(ty)}: {e.Message}"); return true; }
+        catch (UndefinedException) { return false; }
+    }
+
+    bool SafeHolds(Node pred, Env env, string what)
+    {
+        try { return Evaluator.Holds(pred, env); }
+        catch (UnevaluableException e) { report.Warn($"skipped part of {what}: {e.Message}"); return true; }
+    }
+
+    /// <summary>Omitting an output is fine only if the case taken leaves it unconstrained:
+    /// the predicate must hold for EVERY value of the omitted outputs.</summary>
+    (bool Ok, List<string> Detail) HoldsForAll(Node pred, Env env, List<string> omitted, Dictionary<string, Node> types)
+    {
+        try
+        {
+            var domains = omitted.Select(n =>
+            {
+                var t = Evaluator.Eval(types[n], env);
+                return t is ZType zt ? zt.Enumerate() : Z.AsSet(t).Sorted();
+            }).ToList();
+            IEnumerable<List<object>> combos = [[]];
+            foreach (var d in domains) combos = combos.SelectMany(c => d.Select(x => (List<object>)[.. c, x])).ToList();
+            foreach (var combo in combos)
+            {
+                var b = omitted.Zip(combo).ToDictionary(p => p.First, p => p.Second);
+                if (!SafeHolds(pred, env.Child(b), "operation"))
+                {
+                    string vals = string.Join(", ", b.Select(kv => $"{kv.Key} = {Z.Show(kv.Value)}"));
+                    return (false, [$"with {vals} the schema is false at:", .. FailingConjuncts(pred, env.Child(b))]);
+                }
+            }
+            return (true, []);
+        }
+        catch (Exception e) when (e is UnevaluableException or UndefinedException)
+        {
+            // infinite output type: drop conjuncts that mention the omitted outputs
+            report.Warn($"omitted outputs [{string.Join(", ", omitted)}] checked approximately: {e.Message}");
+            var weak = ExplicitPre(pred, omitted.ToHashSet());
+            return (SafeHolds(weak, env, "operation"), FailingConjuncts(weak, env));
+        }
+    }
+
+    // -- the implementation's view --------------------------------------------------------------
+
+    Dictionary<string, object> Abstract(object obj)
+    {
+        var m = obj.GetType().GetMethod("AbstractState", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes)
+                ?? throw new InvalidOperationException("the class has no public AbstractState() method");
+        var raw = Invoke(m, obj, []);
+        var st = Keyed(raw) ?? throw new InvalidOperationException("AbstractState() must return a Dictionary<string, object?>");
+        var missing = stateVars.Where(v => !st.ContainsKey(v)).Order().ToList();
+        var extra = st.Keys.Where(k => !stateVars.Contains(k)).Order().ToList();
+        if (missing.Count > 0 || extra.Count > 0)
+            throw new InvalidOperationException($"AbstractState() keys mismatch: missing [{string.Join(", ", missing)}], unexpected [{string.Join(", ", extra)}]");
+        return stateVars.ToDictionary(k => k, k => FromClr(st[k]) ?? throw new InvalidOperationException($"AbstractState()[\"{k}\"] is null"));
+    }
+
+    /// <summary>A string-keyed dictionary from the implementation, or null.</summary>
+    static Dictionary<string, object?>? Keyed(object? raw)
+    {
+        if (raw is not System.Collections.IDictionary d) return null;
+        var output = new Dictionary<string, object?>();
+        foreach (System.Collections.DictionaryEntry e in d)
+        {
+            if (e.Key is not string k) return null;
+            output[k] = e.Value;
+        }
+        return output;
+    }
+
+    static object? Invoke(MethodBase m, object? target, object?[] args)
+    {
+        try { return m is ConstructorInfo c ? c.Invoke(args) : m.Invoke(target, args); }
+        catch (TargetInvocationException e) when (e.InnerException != null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.InnerException).Throw();
+            throw;
+        }
+    }
+
+    /// <summary>Arrange arguments for a method: by parameter name (case-insensitive), else by position.</summary>
+    static object?[] Arrange(MethodBase m, List<(string Name, object Value, object? ZType)> args)
+    {
+        var ps = m.GetParameters();
+        var output = new object?[ps.Length];
+        bool byName = ps.All(p => args.Any(a => string.Equals(a.Name, p.Name?.TrimStart('@'), StringComparison.OrdinalIgnoreCase)));
+        for (int i = 0; i < ps.Length; i++)
+        {
+            var a = byName ? args.First(x => string.Equals(x.Name, ps[i].Name?.TrimStart('@'), StringComparison.OrdinalIgnoreCase)) : args[i];
+            output[i] = Interop.ToClr(a.Value, ps[i].ParameterType, a.ZType);
+        }
+        return output;
+    }
+
+    static string CallText(string method, List<(string Name, object Value, object? ZType)> args) =>
+        $"{method}({string.Join(", ", args.Select(a => $"{a.Name}: {Z.Show(a.Value)}"))})";
+
+    static string ErrorText(Exception e)
+    {
+        var st = e.StackTrace?.Split('\n').Take(3).Select(l => l.Trim()) ?? [];
+        return $"{e.GetType().Name}: {e.Message}\n" + string.Join("\n", st);
+    }
+
+    // -- state checks ---------------------------------------------------------------------------
+
+    bool CheckState(Dictionary<string, object> st, string where, Failure ctx)
+    {
+        var env = MakeEnv(st);
+        var bad = new List<string>();
+        foreach (var (n, t) in spec.State!.Decls)
+        {
+            if (!IsMember(st[n], t, env))
+            {
+                bad.Add($"{n} = {Z.Show(st[n])} is not in {Unparse.Text(t)}");
+                if (GivenSetHint(t) is { } hint) bad.Add(hint);
+            }
+        }
+        if (bad.Count > 0)
+        {
+            report.Fail(With(ctx, "type", $"state has ill-typed variables {where}", bad));
+            return false;
+        }
+        if (!SafeHolds(spec.State.Pred, env, "state invariant"))
+        {
+            report.Fail(With(ctx, "invariant", $"state invariant broken {where}", FailingConjuncts(spec.State.Pred, env)));
+            return false;
+        }
+        return true;
+    }
+
+    static Failure With(Failure ctx, string kind, string message, List<string>? failed = null, string? error = null) => new()
+    {
+        Kind = kind, Message = message, Failed = failed, Error = error,
+        Operation = ctx.Operation, Inputs = ctx.Inputs, Before = ctx.Before, After = ctx.After,
+        Outputs = ctx.Outputs, Trace = ctx.Trace == null ? null : [.. ctx.Trace],
+    };
+
+    /// <summary>Random inputs for Init (e.g. s? in InitGame) that satisfy its explicit precondition.</summary>
+    List<(string Name, object Value, object? ZType)> InitInputs(out Dictionary<string, object> zb)
+    {
+        zb = [];
+        var init = spec.Init;
+        if (init == null || init.Inputs.Count == 0) return [];
+        var after = stateVars.Select(n => n + "'").Concat(init.Outputs.Select(o => o.Name)).ToHashSet();
+        var pre = ExplicitPre(init.Pred, after);
+        var env = MakeEnv(new Dictionary<string, object>());
+        bool found = false;
+        for (int k = 0; k < 200 && !found; k++)
+        {
+            zb = [];
+            foreach (var (n, t) in init.Inputs) zb[n] = Gen(Evaluator.Eval(t, env.Child(zb)));
+            found = SafeHolds(pre, env.Child(zb), $"precondition of {init.Name}");
+        }
+        if (!found) report.Warn($"could not find inputs satisfying {Unparse.Text(pre)}; using unchecked ones");
+        var b = zb;
+        return init.Inputs.Select(i => (Spec.StripDecoration(i.Name), b[i.Name], (object?)Evaluator.Eval(i.Type, env.Child(b)))).ToList();
+    }
+
+    // -- random values --------------------------------------------------------------------------
+
+    object Gen(object ty)
+    {
+        switch (ty)
+        {
+            case BoolType: return rng.Next(2) == 1;
+            case FiniteType ft: return ft.Elems[rng.Next(ft.Elems.Count)];
+            case ZSet s:
+            {
+                if (s.Count == 0) throw new UndefinedException("cannot choose from an empty set");
+                var l = s.Sorted();
+                return l[rng.Next(l.Count)];
+            }
+            case IntType it:
+            {
+                long lo = it.Lo ?? -3;
+                return lo + rng.Next(9);
+            }
+            case PowerType pt:
+            {
+                int n = rng.Next(pt.NonEmpty ? 1 : 0, 4);
+                try
+                {
+                    var b = Z.AsSet(pt.Base).Sorted();
+                    return new ZSet(b.OrderBy(_ => rng.Next()).Take(Math.Min(n, b.Count)));
+                }
+                catch (UnevaluableException)
+                {
+                    return new ZSet(Enumerable.Range(0, n).Select(_ => Gen(pt.Base)).ToList());
+                }
+            }
+            case SeqType st:
+            {
+                int n = rng.Next(st.SeqKind == "seq1" ? 1 : 0, 4);
+                return new ZSeq(Enumerable.Range(0, n).Select(_ => Gen(st.Base)).ToList());
+            }
+            case CrossType ct: return new ZTuple(ct.Parts.Select(Gen).ToArray());
+            case FunType f:
+            {
+                IEnumerable<object> keys = f.IsTotal
+                    ? Z.AsSet(f.A).Sorted()
+                    : new ZSet(Enumerable.Range(0, rng.Next(4)).Select(_ => Gen(f.A)).ToList()).Sorted();
+                return new ZSet(keys.Select(k => (object)new ZTuple(k, Gen(f.B))).ToList());
+            }
+        }
+        throw new UnevaluableException($"cannot generate values of {Z.Show(ty)}");
+    }
+
+    // -- main loop ------------------------------------------------------------------------------
+
+    public Report Run(int runs = 30, int steps = 20)
+    {
+        if (!SetupConstants()) return report;
+        var cls = FindType(spec.State!.Name);
+        if (cls == null)
+        {
+            report.Fail(new Failure { Kind = "interface", Message = $"the implementation has no class {spec.State.Name}" });
+            return report;
+        }
+        var ops = spec.Operations;
+        var methods = new Dictionary<string, MethodInfo>();
+        foreach (var op in ops)
+        {
+            string name = Spec.Pascal(op.Name);
+            var cands = cls.GetMethods(BindingFlags.Public | BindingFlags.Instance).Where(m => m.Name == name).ToList();
+            var m = cands.FirstOrDefault(c => c.GetParameters().Length == op.Inputs.Count) ?? cands.FirstOrDefault();
+            if (m == null)
+                report.Fail(new Failure { Kind = "interface", Operation = op.Name, Message = $"class {cls.Name} has no public method {name}() for operation {op.Name}" });
+            else if (m.GetParameters().Length != op.Inputs.Count)
+                report.Fail(new Failure { Kind = "interface", Operation = op.Name, Message = $"{cls.Name}.{name}() must take {op.Inputs.Count} parameter(s): {string.Join(", ", op.Inputs.Select(i => Spec.Param(i.Name)))}" });
+            else methods[op.Name] = m;
+        }
+        int initCount = spec.Init?.Inputs.Count ?? 0;
+        var ctor = cls.GetConstructors().FirstOrDefault(c => c.GetParameters().Length == initCount);
+        if (ctor == null)
+            report.Fail(new Failure { Kind = "interface", Message = $"class {cls.Name} needs a public constructor with {initCount} parameter(s)" +
+                (initCount > 0 ? $": {string.Join(", ", spec.Init!.Inputs.Select(i => Spec.Param(i.Name)))}" : "") });
+        if (!report.Ok) return report;
+
+        var calls = ops.ToDictionary(o => o.Name, _ => 0);
+        var refusals = ops.ToDictionary(o => o.Name, _ => 0);
+        int checkedSteps = 0;
+        for (int run = 0; run < runs; run++)
+        {
+            var initArgs = InitInputs(out var initIn);
+            string call = "new " + CallText(cls.Name, initArgs);
+            object obj;
+            Dictionary<string, object> st;
+            try
+            {
+                obj = Invoke(ctor!, null, Arrange(ctor!, initArgs))!;
+                st = Abstract(obj);
+            }
+            catch (Exception e)
+            {
+                report.Fail(new Failure { Kind = "crash", Message = $"constructing {call} failed: {e.Message}", Error = ErrorText(e) });
+                return report;
+            }
+            var trace = new List<string> { call };
+            var ctx = new Failure { Trace = [call] };
+            if (!CheckState(st, "after initialisation", ctx)) return report;
+            if (spec.Init != null)
+            {
+                var b = new Dictionary<string, object>(initIn);
+                foreach (var (n, v) in st) b[n + "'"] = v;
+                var env = MakeEnv(b);
+                if (!SafeHolds(spec.Init.Pred, env, spec.Init.Name))
+                {
+                    report.Fail(new Failure
+                    {
+                        Kind = "init", Message = $"{call}: initial state does not satisfy {spec.Init.Name}",
+                        Inputs = initIn.ToDictionary(kv => kv.Key, kv => Z.Show(kv.Value)),
+                        After = ShowState(st), Failed = FailingConjuncts(spec.Init.Pred, env), Trace = [call],
+                    });
+                    return report;
+                }
+            }
+            for (int step = 0; step < steps && ops.Count > 0; step++)
+            {
+                var op = ops[rng.Next(ops.Count)];
+                if (!Step(obj, op, methods[op.Name], st, trace, calls, refusals)) break;
+                st = lastState;
+                checkedSteps++;
+            }
+            if (report.Failures.Count >= 3) break;
+        }
+        report.Stats = new Stats { Runs = runs, StepsChecked = checkedSteps, Calls = calls, Refusals = refusals };
+        foreach (var op in ops)
+            if (calls[op.Name] > 0 && refusals[op.Name] == calls[op.Name])
+                report.Warn($"{op.Name} refused every call; its success path was never tested");
+        return report;
+    }
+
+    bool Step(object obj, Schema op, MethodInfo method, Dictionary<string, object> st, List<string> trace,
+              Dictionary<string, int> calls, Dictionary<string, int> refusals)
+    {
+        var preEnv = MakeEnv(st);
+        var inputs = new Dictionary<string, object>();
+        var args = new List<(string Name, object Value, object? ZType)>();
+        try
+        {
+            foreach (var (n, t) in op.Inputs)
+            {
+                var ty = Evaluator.Eval(t, preEnv.Child(inputs));
+                inputs[n] = Gen(ty);
+                args.Add((Spec.StripDecoration(n), inputs[n], ty));
+            }
+        }
+        catch (Exception e) when (e is UnevaluableException or UndefinedException)
+        {
+            report.Warn($"could not generate inputs for {op.Name}: {e.Message}");
+            lastState = st;
+            return true;
+        }
+        string call = CallText(method.Name, args);
+        trace.Add(call);
+        calls[op.Name]++;
+        var ctx = new Failure
+        {
+            Operation = op.Name, Inputs = inputs.ToDictionary(kv => kv.Key, kv => Z.Show(kv.Value)),
+            Before = ShowState(st), Trace = [.. trace],
+        };
+        bool refused = false;
+        object? output = null;
+        try
+        {
+            output = Invoke(method, obj, Arrange(method, args));
+        }
+        catch (Exception e)
+        {
+            if (refusal != null && refusal.IsInstanceOfType(e)) refused = true;
+            else
+            {
+                report.Fail(With(ctx, "crash", $"{call} threw {e.GetType().Name}: {e.Message}", error: ErrorText(e)));
+                return false;
+            }
+        }
+        Dictionary<string, object> now;
+        try { now = Abstract(obj); }
+        catch (Exception e)
+        {
+            report.Fail(With(ctx, "crash", $"AbstractState() failed after {call}: {e.Message}"));
+            return false;
+        }
+        ctx.After = ShowState(now);
+        var afterNames = stateVars.Select(n => n + "'").Concat(op.Outputs.Select(o => o.Name)).ToHashSet();
+        if (refused)
+        {
+            refusals[op.Name]++;
+            var pre = ExplicitPre(op.Pred, afterNames);
+            if (SafeHolds(pre, preEnv.Child(inputs), $"precondition of {op.Name}"))
+            {
+                report.Fail(With(ctx, "refusal", $"{call} threw PreconditionException although the precondition of {op.Name} holds"));
+                return false;
+            }
+            if (!StateEquals(now, st))
+            {
+                report.Fail(With(ctx, "refusal", $"{call} changed the state before refusing"));
+                return false;
+            }
+            lastState = now;
+            return true;
+        }
+        var outs = new Dictionary<string, object>();
+        var omitted = new List<string>(); // outputs left out (or null): the branch taken must not constrain them
+        var outTypes = op.Outputs.ToDictionary(o => o.Name, o => o.Type);
+        var expected = op.Outputs.Select(o => o.Name).ToList();
+        var allowed = expected.Select(Spec.StripDecoration).ToList();
+        if (expected.Count > 0)
+        {
+            var dict = Keyed(output);
+            if (dict == null)
+            {
+                report.Fail(With(ctx, "interface",
+                    $"{call} must return a Dictionary<string, object?> with keys [{string.Join(", ", allowed)}], got {(output == null ? "null" : output.GetType().Name)}"));
+                return false;
+            }
+            var unknown = dict.Keys.Where(k => !allowed.Contains(k)).Order().ToList();
+            if (unknown.Count > 0)
+            {
+                report.Fail(With(ctx, "interface", $"{call} returned unexpected keys [{string.Join(", ", unknown)}]; allowed: [{string.Join(", ", allowed)}]"));
+                return false;
+            }
+            foreach (var n in expected)
+            {
+                var v = dict.GetValueOrDefault(Spec.StripDecoration(n));
+                if (v == null) omitted.Add(n);
+                else outs[n] = FromClr(v)!;
+            }
+        }
+        ctx.Outputs = outs.ToDictionary(kv => kv.Key, kv => Z.Show(kv.Value));
+        foreach (var n in omitted) ctx.Outputs[n] = "(omitted)";
+        if (!CheckState(now, $"after {call}", ctx)) return false;
+        var bind = new Dictionary<string, object>(inputs);
+        foreach (var (k, v) in outs) bind[k] = v;
+        foreach (var (k, v) in now) bind[k + "'"] = v;
+        var env = preEnv.Child(bind);
+        foreach (var (n, v) in outs)
+        {
+            var t = outTypes[n];
+            if (!IsMember(v, t, env))
+            {
+                var failed = new List<string> { $"{n} = {Z.Show(v)} notin {Unparse.Text(t)}" };
+                if (GivenSetHint(t) is { } hint) failed.Add(hint);
+                report.Fail(With(ctx, "type",
+                    $"{call} returned '{Spec.StripDecoration(n)}' = {Z.Show(v)}, which is not in its declared type {Unparse.Text(t)} (output {n})", failed));
+                return false;
+            }
+        }
+        if (omitted.Count > 0)
+        {
+            var (ok, detail) = HoldsForAll(op.Pred, env, omitted, outTypes);
+            if (!ok)
+            {
+                string names = string.Join(", ", omitted.Select(n => $"'{Spec.StripDecoration(n)}'"));
+                report.Fail(With(ctx, "postcondition", $"{call} omitted {names}, but the case it is in ({op.Name}) requires a specific value for it", detail));
+                return false;
+            }
+        }
+        else if (!SafeHolds(op.Pred, env, op.Name))
+        {
+            report.Fail(With(ctx, "postcondition", $"{call} does not satisfy {op.Name}", FailingConjuncts(op.Pred, env)));
+            return false;
+        }
+        lastState = now;
+        return true;
+    }
+
+    // -- entry points ---------------------------------------------------------------------------
+
+    public static Report Check(Spec spec, Assembly asm, int runs = 30, int steps = 20, int seed = 0, int pool = 4) =>
+        new Checker(spec, asm, pool, seed).Run(runs, steps);
+
+    public static Report CheckFile(string specPath, string implPath, int runs = 30, int steps = 20, int seed = 0, int pool = 4)
+    {
+        var spec = Spec.LoadFile(specPath);
+        Assembly asm;
+        try { asm = ImplLoader.Load(implPath); }
+        catch (CompileException e)
+        {
+            var r = new Report();
+            r.Fail(new Failure { Kind = "compile", Message = $"{implPath} does not compile", Failed = [.. e.Errors] });
+            return r;
+        }
+        return Check(spec, asm, runs, steps, seed, pool);
+    }
+}
