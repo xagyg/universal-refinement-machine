@@ -49,9 +49,7 @@ dividers, paragraphs, and the ASCII operator table. Not-equals is only `/=`.
 If you use the Universal Refinement Machine in your work, please cite it. The same
 details are in [CITATION.cff](CITATION.cff), which GitHub shows as "Cite this repository".
 
-> Brad Long. *Universal Refinement Machine: turns Z specifications into working
-> Python or C# code, using an LLM to write the code and the spec itself to check it.*
-> 2026. https://github.com/xagyg/universal-refinement-machine
+> Brad Long. *Universal Refinement Machine*. 2026. https://github.com/xagyg/universal-refinement-machine
 
 ```bibtex
 @software{long_universal_refinement_machine_2026,
