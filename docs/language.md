@@ -88,7 +88,6 @@ and `%% note:` for remarks to readers.
 Not-equals is only `/=`. `!=` is rejected, because `!` belongs to the name before it:
 `r!=true` reads as the output `r!` equals `true`, and a `!` name the schema doesn't
 declare is reported as an error that suggests `/=`.
-(Known gap: zspec2py reports the undeclared `r!`; zspec2cs does not yet.)
 
 A quantifier's body stops at the end of its line; put it in parentheses to span lines.
 

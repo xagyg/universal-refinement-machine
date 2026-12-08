@@ -98,6 +98,17 @@ public sealed class Spec
                 var s = ResolveDecls(p.Decls, p.Line);
                 s.Name = p.Name!;
                 if (p.Pred != null && !p.Pred.IsTrue) s.Pred = Parser.Conj([s.Pred, p.Pred]);
+                var declared = s.VarNames.ToHashSet();
+                var undeclared = Ast.FreeNames(p.Pred).Where(n => n.EndsWith('!') && !declared.Contains(n))
+                    .Order(StringComparer.Ordinal).ToList();
+                if (undeclared.Count > 0)
+                {
+                    string n = undeclared[0], bare = n[..^1];
+                    throw new ZSyntaxException(
+                        $"line {p.Line}: schema {p.Name} uses output {n} but does not declare it. " +
+                        $"If you meant not-equals, write '{bare} /= ...': '{bare}!=' reads as " +
+                        $"the output {n} followed by '='");
+                }
                 Schemas[p.Name!] = s;
                 break;
             }

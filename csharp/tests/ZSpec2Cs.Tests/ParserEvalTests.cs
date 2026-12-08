@@ -72,6 +72,12 @@ public class ParserEvalTests
         var p = new Parser(Lexer.Tokenize("r!=TRUE")).PredicateBlock();
         Assert.Equal(Node.Rel("=", Node.Name("r!"), Node.Name("TRUE")), p);
         Assert.True(Pred("r!=TRUE", new() { ["r!"] = true }));
+        // ...but if the schema never declares r!, that was almost certainly meant as not-equals
+        var u = Assert.Throws<ZSyntaxException>(() => Spec.Load("schema S { x : N; y : N | x!=y }"));
+        Assert.Contains("x /=", u.Message);
+        Assert.Contains("x!", u.Message);
+        var ok = Spec.Load("schema S { r! : N | r!=1 }");
+        Assert.True(ok.Schemas.ContainsKey("S"));
     }
 
     [Fact]

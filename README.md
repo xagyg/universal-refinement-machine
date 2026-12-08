@@ -43,6 +43,3 @@ the shape of the generated code.
 
 [docs/language.md](docs/language.md) covers box and brace schemas, the `---` and `|`
 dividers, paragraphs, and the ASCII operator table. Not-equals is only `/=`.
-
-Known difference: for `r!=x` where the schema never declares `r!`, zspec2py reports
-an error suggesting `/=`; zspec2cs does not yet.
