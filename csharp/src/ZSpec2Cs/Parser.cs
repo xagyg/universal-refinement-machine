@@ -62,7 +62,18 @@ public class Parser(List<Tok> toks)
         {
             SkipNl();
             if (Peek().Kind == TokKind.Eof || At(stop)) break;
-            if (At("Delta", "Xi"))
+            if (At("Delta") && Peek(1).Kind == TokKind.Op && Peek(1).Value == "(")
+            {
+                // Object-Z delta list: Delta(x, y) names the variables an operation may change
+                Next();
+                Next();
+                var names = new List<string>();
+                if (!At(")")) names.Add(Ident());
+                while (At(",")) { Next(); names.Add(Ident()); }
+                Expect(")");
+                items.Add(new DeltaDecl([.. names]));
+            }
+            else if (At("Delta", "Xi"))
             {
                 string mode = Next().Value;
                 items.Add(new InclDecl(mode, Ident(), false));
@@ -190,6 +201,7 @@ public class Parser(List<Tok> toks)
             return node;
         }
         if (left.Kind == "name") return Node.SchemaRef(left.S!);
+        if (left.Kind == "dot" && !left.S!.EndsWith('\'')) return Node.Promote(left[0]!, left.S); // Object-Z a.Op, a.INIT
         throw Error("expected a predicate");
     }
 
@@ -241,6 +253,13 @@ public class Parser(List<Tok> toks)
         var t = Peek();
         if (t.IsSym && PrefixFns.Contains(t.Value)) { Next(); return Node.Prefix(t.Value, Unary()); }
         if (At("-")) { Next(); return Node.Neg(Unary()); }
+        var nxt = Peek(1);
+        if (t.Kind == TokKind.Ident && t.Value is "poly" or "own"
+            && (nxt.Kind == TokKind.Ident || (nxt.Kind == TokKind.Kw && PrefixFns.Contains(nxt.Value))))
+        {
+            Next(); // Object-Z type modifiers: poly C (C or a subclass), own C
+            return Node.Prefix(t.Value, Unary());
+        }
         return Postfix();
     }
 
@@ -265,6 +284,7 @@ public class Parser(List<Tok> toks)
                 e = Node.Image(e, s);
             }
             else if (At("~")) { Next(); e = Node.Inverse(e); }
+            else if (At(".")) { Next(); e = Node.Dot(e, Ident()); } // Object-Z: a.x, a.x', a.Op, a.INIT
             else return e;
         }
     }
@@ -311,6 +331,101 @@ public class Parser(List<Tok> toks)
             return Node.SetLit(items.ToArray());
         }
         throw Error("expected an expression");
+    }
+
+    // -- Object-Z operation expressions --------------------------------------------------------
+    /// <summary>An Object-Z operation expression.</summary>
+    /// <summary>An Object-Z operation expression. Binding, tightest first: and, then || and
+    /// ||!, then [] (or), then ;;.</summary>
+    public OpExpr OpExpression()
+    {
+        var left = OpChoiceLevel();
+        while (AtSeq())
+        {
+            Next(); Next();
+            left = new OpCompose(";;", left, OpChoiceLevel());
+        }
+        return left;
+    }
+
+    bool AtSeq() => At(";") && Peek(1).Value == ";";
+
+    OpExpr OpChoiceLevel()
+    {
+        var left = OpPar();
+        while (At("or") || AtChoice())
+        {
+            if (!At("or")) Next();
+            Next();
+            left = new OpChoice(left, OpPar());
+        }
+        return left;
+    }
+
+    OpExpr OpPar()
+    {
+        var left = OpConj();
+        while (true)
+        {
+            if (At("||!")) { Next(); left = new OpCompose("||!", left, OpConj()); }
+            else if (At("|") && Peek(1).Value == "|") { Next(); Next(); left = new OpCompose("||", left, OpConj()); }
+            else return left;
+        }
+    }
+
+    bool AtChoice() => At("[") && Peek(1).Kind == TokKind.Op && Peek(1).Value == "]";
+
+    OpExpr OpConj()
+    {
+        var left = OpUnary();
+        while (At("and")) { Next(); left = new OpAnd(left, OpUnary()); }
+        return left;
+    }
+
+    OpExpr OpUnary()
+    {
+        if (At("("))
+        {
+            Next();
+            var e = OpExpression();
+            Expect(")");
+            return e;
+        }
+        if (At("[") && !AtChoice()) // scope enrichment [D | P] @ Op
+        {
+            Next();
+            var decls = DeclList("|", "]");
+            var preds = new List<Node>();
+            if (At("|"))
+            {
+                Next();
+                while (true)
+                {
+                    SkipNl();
+                    preds.Add(Pred());
+                    if (At(";")) { Next(); continue; }
+                    break;
+                }
+                SkipNl();
+            }
+            Expect("]");
+            Expect("@");
+            return new OpScope(decls, Conj(preds), OpExpression());
+        }
+        if (AtSeq()) throw Error("distributed sequential composition (;; x : S @ Op) is not supported yet");
+        if (At("and") || AtChoice()) // distributed: and x : S @ Op
+        {
+            string q = At("and") ? "and" : "[]";
+            Next();
+            if (q == "[]") Next();
+            var decls = DeclList("@");
+            Expect("@");
+            return new OpDist(q, decls, OpExpression());
+        }
+        var t = Next();
+        if (t.Kind != TokKind.Ident) throw new ZSyntaxException($"line {t.Line}: expected an operation, found '{t.Value}'");
+        if (At(".")) { Next(); return new OpPromote(Node.Name(t.Value), Ident()); }
+        return new OpRef(t.Value);
     }
 
     bool LooksLikeDecl()

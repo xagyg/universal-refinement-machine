@@ -11,7 +11,7 @@ public sealed record SchemaOpExpr(string Op, SchemaExpr Left, SchemaExpr Right) 
 
 public sealed class Paragraph
 {
-    public required string Kind { get; init; } // given, freetype, define, schema, schemaexpr, axdef
+    public required string Kind { get; set; } // given, freetype, define, schema, schemaexpr, axdef; Object-Z: class, state, init, op
     public int Line { get; init; }
     public string? Name { get; init; }
     public List<Decl> Decls { get; init; } = [];
@@ -20,7 +20,18 @@ public sealed class Paragraph
     public List<string> Names { get; init; } = []; // given set names or free type constants
     public Node? Define { get; init; }
     public SchemaExpr? Expr { get; init; }
+    /// <summary>Object-Z: a class's parts (Kind "class"), or a state's secondary variables (Kind "state").</summary>
+    public ClassDef? Class { get; init; }
+    public List<Decl> Secondary { get; init; } = [];
+    /// <summary>Object-Z: an operation defined by expression (Kind "opexpr").</summary>
+    public OpExpr? Op { get; init; }
 }
+
+/// <summary>An Object-Z class as written: its parts are Paragraphs whose Kind is state, init,
+/// op, axdef, or a plain Z kind for local definitions.</summary>
+public sealed record ClassDef(List<string> Params, List<string>? Visible,
+                              List<(string Name, Dictionary<string, string> Renames, int Line)> Parents,
+                              List<Paragraph> Members);
 
 public static class Document
 {
@@ -35,6 +46,16 @@ public static class Document
     // Brace style:  schema Name {  ...  ---  (or '|')  ...  }      axdef {  ...  }
     static readonly Regex BraceOpen = new(@"^(?:schema\s+([A-Za-z_][A-Za-z0-9_]*)|axdef)\s*\{(.*)$");
     static readonly Regex BraceSepInline = new(@"^(.*?)(?:^|\s)-{3,}(?:\s+|$)(.*)$");
+    // Object-Z (dialect "objectz" only): a class and the parts inside it.
+    //   class Name[X] {  visible (...)  inherit A[new/old]  state {..}  INIT {..}  op Op {..}  }
+    static readonly Regex ClassOpen = new(@"^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[([^\]]*)\])?\s*\{(.*)$");
+    static readonly Regex MemberOpen = new(@"^(?:(state|INIT)|op\s+([A-Za-z_][A-Za-z0-9_]*))\s*\{(.*)$");
+    static readonly Regex VisibleRe = new(@"^visible\s*\(([^)]*)\)(.*)$");
+    static readonly Regex InheritRe = new(@"^inherit\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[(.*)\])?\s*$");
+    static readonly Regex RenameRe = new(@"^\s*([A-Za-z_]\w*)\s*/\s*([A-Za-z_]\w*)\s*$");
+    static readonly Regex LocalConst = new(@"^[A-Za-z_][A-Za-z0-9_]*\s*(?:,\s*[A-Za-z_][A-Za-z0-9_]*\s*)*:(?!:)");
+    static readonly Regex NameRe = new(@"^[A-Za-z_][A-Za-z0-9_]*$");
+    static readonly Regex BoxClass = new(@"^\+\s*={2,}");
     static readonly Regex AnnotationRe = new(@"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$");
 
     /// <summary>Pull out '%%' annotation lines. Returns the text with them blanked, and
@@ -53,7 +74,7 @@ public static class Document
             {
                 string body = s[2..].Trim();
                 var m = AnnotationRe.Match(body);
-                if (m.Success && m.Groups[1].Value.ToLowerInvariant() is "driver" or "note")
+                if (m.Success && m.Groups[1].Value.ToLowerInvariant() is "driver" or "note" or "system")
                 {
                     current = m.Groups[1].Value.ToLowerInvariant();
                     if (!notes.ContainsKey(current)) notes[current] = [];
@@ -95,17 +116,101 @@ public static class Document
     }
 
     public abstract record RawPara(int Line);
-    public sealed record RawBox(string? Name, List<string> DeclLines, List<string> PredLines, int Line) : RawPara(Line);
+    /// <summary>Role: schema, axdef, or in an Object-Z class state, init, op.</summary>
+    public sealed record RawBox(string? Name, List<string> DeclLines, List<string> PredLines, int Line, string Role = "") : RawPara(Line);
     public sealed record RawText(string Text, int Line) : RawPara(Line);
+    public sealed record RawClass(string Name, List<string> Params, List<RawPara> Items, int Line) : RawPara(Line);
+    public sealed record RawVisible(List<string> Names, int Line) : RawPara(Line);
+    public sealed record RawInherit(string Name, Dictionary<string, string> Renames, int Line) : RawPara(Line);
 
-    /// <summary>Split a spec into raw paragraphs: boxes (box or brace style) and text.</summary>
-    public static List<RawPara> Split(string text)
+    /// <summary>Collect the text between an opening '{' (already consumed; rest is the text
+    /// after it on line i) and its matching '}', counting set braces inside. Returns the body
+    /// lines and moves i to the line with the closing brace. Text after the closing '}' is
+    /// an error, unless after is given, which then receives it.</summary>
+    static List<string> CollectBraces(IList<string> lines, ref int i, string rest, string what,
+                                      Func<int, int> lineNo, bool keepLayout = false, List<string>? after = null)
+    {
+        var body = new List<string>();
+        int depth = 1;
+        int start = lineNo(i);
+        while (true)
+        {
+            var seg = new System.Text.StringBuilder();
+            string t = Lexer.StripComment(rest);
+            for (int j = 0; j < t.Length; j++)
+            {
+                char ch = t[j];
+                if (ch == '{') depth++;
+                else if (ch == '}')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        if (t[(j + 1)..].Trim().Length > 0)
+                        {
+                            if (after != null) after.Add(t[(j + 1)..]);
+                            else throw new ZSyntaxException($"line {lineNo(i)}: unexpected text after the '}}' that closes {what}");
+                        }
+                        break;
+                    }
+                }
+                seg.Append(ch);
+            }
+            body.Add(keepLayout ? seg.ToString().TrimEnd() : seg.ToString().Trim());
+            if (depth == 0) return body;
+            i++;
+            if (i >= lines.Count)
+                throw new ZSyntaxException($"line {start}: the '{{' of {what} is never closed");
+            rest = lines[i];
+        }
+    }
+
+    /// <summary>Split the lines of a brace schema at its divider (' --- ' or the first '|'
+    /// outside brackets).</summary>
+    static (List<string> Decl, List<string> Pred, bool Divided) SplitBraceBody(List<string> body)
+    {
+        var decl = new List<string>();
+        var pred = new List<string>();
+        bool inPred = false;
+        int nest = 0; // bracket depth carried across declaration lines
+        foreach (var part in body)
+        {
+            if (inPred) { pred.Add(part); continue; }
+            var (cut, n2) = BraceDivider(part, nest);
+            nest = n2;
+            if (cut != null)
+            {
+                inPred = true;
+                decl.Add(part[..cut.Value.Start]);
+                pred.Add(part[cut.Value.End..]);
+            }
+            else decl.Add(part);
+        }
+        return (decl, pred, inPred);
+    }
+
+    /// <summary>Remove the common leading whitespace of the non-blank lines.</summary>
+    static List<string> Dedent(List<string> lines)
+    {
+        var widths = lines.Where(l => l.Trim().Length > 0).Select(l => l.Length - l.TrimStart().Length).ToList();
+        int w = widths.Count > 0 ? widths.Min() : 0;
+        return lines.Select(l => l.Trim().Length == 0 ? "" : l[w..]).ToList();
+    }
+
+    /// <summary>Split a spec into raw paragraphs: boxes (box or brace style) and text. With
+    /// dialect "objectz" there are also classes, whose items are raw paragraphs of the class.</summary>
+    public static List<RawPara> Split(string text, string dialect = "z") =>
+        SplitLines(ExtractAnnotations(text).Text.Split('\n'), 1, dialect == "objectz" ? "objectz" : "top");
+
+    /// <summary>ctx: top (plain Z), objectz (top level of an Object-Z file) or class.</summary>
+    static List<RawPara> SplitLines(IList<string> input, int firstLine, string ctx)
     {
         var raw = new List<RawPara>();
-        var lines = ExtractAnnotations(text).Text.Split('\n');
+        var lines = input.ToList();
         int i = 0;
         var curText = new List<string>();
         int curStart = 0;
+        int LineNo(int k) => firstLine + k;
 
         void Flush()
         {
@@ -114,66 +219,102 @@ public static class Document
             curText = [];
         }
 
-        while (i < lines.Length)
+        while (i < lines.Count)
         {
             string line = lines[i];
             string s = line.Trim();
+            if (BoxClass.IsMatch(s))
+                throw new ZSyntaxException($"line {LineNo(i)}: there are no box classes ('+=='); write an Object-Z class " +
+                                           $"in brace form{(ctx == "top" ? " in a .oz file" : "")}: class Name {{ ... }}");
+            var mc = ClassOpen.Match(s);
+            if (mc.Success && ctx == "top")
+                throw new ZSyntaxException($"line {LineNo(i)}: 'class' is Object-Z: name the file .oz or pass --dialect objectz");
+            if (mc.Success && ctx == "class")
+                throw new ZSyntaxException($"line {LineNo(i)}: a class can't be declared inside another class");
+            if (mc.Success)
+            {
+                Flush();
+                int start = LineNo(i);
+                string name = mc.Groups[1].Value;
+                var body = Dedent(CollectBraces(lines, ref i, mc.Groups[3].Value, $"class {name}", LineNo, keepLayout: true));
+                var items = SplitLines(body, start, "class");
+                var pars = mc.Groups[2].Success
+                    ? mc.Groups[2].Value.Split(',').Select(x => x.Trim()).Where(x => x.Length > 0).ToList()
+                    : [];
+                raw.Add(new RawClass(name, pars, items, start));
+                i++;
+                continue;
+            }
+            if (ctx == "class")
+            {
+                var mv = VisibleRe.Match(s);
+                if (mv.Success)
+                {
+                    Flush();
+                    var names = mv.Groups[1].Value.Split(',').Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
+                    var bad = names.FirstOrDefault(x => !NameRe.IsMatch(x));
+                    if (bad != null) throw new ZSyntaxException($"line {LineNo(i)}: visible lists names, not '{bad}'");
+                    raw.Add(new RawVisible(names, LineNo(i)));
+                    if (mv.Groups[2].Value.Trim().Length > 0) lines[i] = mv.Groups[2].Value; // more of the class on this line
+                    else i++;
+                    continue;
+                }
+                var mi = InheritRe.Match(s);
+                if (mi.Success)
+                {
+                    Flush();
+                    var renames = new Dictionary<string, string>();
+                    foreach (var pair in (mi.Groups[2].Success ? mi.Groups[2].Value : "").Split(','))
+                    {
+                        if (pair.Trim().Length == 0) continue;
+                        var m2 = RenameRe.Match(pair);
+                        if (!m2.Success)
+                            throw new ZSyntaxException($"line {LineNo(i)}: a renaming is new/old, as in inherit A[size/count]; found '{pair.Trim()}'");
+                        renames[m2.Groups[2].Value] = m2.Groups[1].Value;
+                    }
+                    raw.Add(new RawInherit(mi.Groups[1].Value, renames, LineNo(i)));
+                    i++;
+                    continue;
+                }
+                if (s.StartsWith("inherit") || s.StartsWith("visible"))
+                    throw new ZSyntaxException($"line {LineNo(i)}: can't read '{s}'; write 'visible (a, INIT, Op)' or 'inherit A' on a line of its own");
+                var mm = MemberOpen.Match(s);
+                if (mm.Success)
+                {
+                    Flush();
+                    int start = LineNo(i);
+                    string role = mm.Groups[2].Success ? "op" : mm.Groups[1].Value.ToLowerInvariant();
+                    string name = mm.Groups[2].Success ? mm.Groups[2].Value : mm.Groups[1].Value;
+                    string what = role == "op" ? $"op {name}" : name;
+                    var rest = new List<string>();
+                    var body = CollectBraces(lines, ref i, mm.Groups[3].Value, what, LineNo, after: rest);
+                    var (decl, pred, divided) = SplitBraceBody(body);
+                    if (role == "init" && !divided) { pred = decl; decl = []; } // INIT holds predicates only
+                    raw.Add(new RawBox(name, decl, pred, start, role));
+                    if (rest.Count > 0) lines[i] = rest[0]; // more of the class on this line
+                    else i++;
+                    continue;
+                }
+                if (LocalConst.IsMatch(s))
+                {
+                    // a class constant on one line:  capacity : N1 | capacity <= 5
+                    Flush();
+                    var (decl, pred, _) = SplitBraceBody([s]);
+                    raw.Add(new RawBox(null, decl, pred, LineNo(i), "axdef"));
+                    i++;
+                    continue;
+                }
+            }
             var mb = BraceOpen.Match(s);
             if (mb.Success)
             {
                 Flush();
-                int start = i + 1;
+                int start = LineNo(i);
                 string? name = mb.Groups[1].Success ? mb.Groups[1].Value : null;
                 string what = name != null ? $"schema {name}" : "axdef";
-                // Collect the text between the outer braces, counting set braces inside.
-                var body = new List<string>();
-                string rest = mb.Groups[2].Value;
-                int depth = 1;
-                while (true)
-                {
-                    var seg = new System.Text.StringBuilder();
-                    string t = Lexer.StripComment(rest);
-                    for (int j = 0; j < t.Length; j++)
-                    {
-                        char ch = t[j];
-                        if (ch == '{') depth++;
-                        else if (ch == '}')
-                        {
-                            depth--;
-                            if (depth == 0)
-                            {
-                                if (t[(j + 1)..].Trim().Length > 0)
-                                    throw new ZSyntaxException($"line {i + 1}: unexpected text after the '}}' that closes {what}");
-                                break;
-                            }
-                        }
-                        seg.Append(ch);
-                    }
-                    body.Add(seg.ToString().Trim());
-                    if (depth == 0) break;
-                    i++;
-                    if (i >= lines.Length)
-                        throw new ZSyntaxException($"line {start}: the '{{' of {what} is never closed");
-                    rest = lines[i];
-                }
-                var decl = new List<string>();
-                var pred = new List<string>();
-                bool inPred = false;
-                int nest = 0; // bracket depth carried across declaration lines
-                foreach (var part in body)
-                {
-                    if (inPred) { pred.Add(part); continue; }
-                    var (cut, n2) = BraceDivider(part, nest);
-                    nest = n2;
-                    if (cut != null)
-                    {
-                        inPred = true;
-                        decl.Add(part[..cut.Value.Start]);
-                        pred.Add(part[cut.Value.End..]);
-                    }
-                    else decl.Add(part);
-                }
-                raw.Add(new RawBox(name, decl, pred, start));
+                var body = CollectBraces(lines, ref i, mb.Groups[2].Value, what, LineNo);
+                var (decl, pred, _) = SplitBraceBody(body);
+                raw.Add(new RawBox(name, decl, pred, start, name != null ? "schema" : "axdef"));
                 i++;
                 continue;
             }
@@ -182,12 +323,12 @@ public static class Document
             {
                 Flush();
                 string? name = m.Groups[1].Success ? m.Groups[1].Value : null;
-                int start = i + 1;
+                int start = LineNo(i);
                 var decl = new List<string>();
                 var pred = new List<string>();
                 bool inPred = false, closed = false;
                 i++;
-                while (i < lines.Length)
+                while (i < lines.Count)
                 {
                     string s2 = lines[i].Trim();
                     var mo = BoxOpen.Match(s2);
@@ -198,7 +339,7 @@ public static class Document
                     i++;
                 }
                 if (!closed) throw new ZSyntaxException($"line {start}: box is never closed with '+--'");
-                raw.Add(new RawBox(name, decl, pred, start));
+                raw.Add(new RawBox(name, decl, pred, start, name != null ? "schema" : "axdef"));
                 i++;
                 continue;
             }
@@ -214,7 +355,7 @@ public static class Document
             {
                 Flush();
                 curText = [line];
-                curStart = i + 1;
+                curStart = LineNo(i);
             }
             i++;
         }
@@ -331,23 +472,162 @@ public static class Document
         return Disj();
     }
 
-    public static List<Paragraph> Parse(string text)
+    public static List<Paragraph> Parse(string text, string dialect = "z")
     {
         var paras = new List<Paragraph>();
         var schemaNames = new HashSet<string>();
-        foreach (var item in Split(text))
+        foreach (var item in Split(text, dialect))
         {
-            if (item is RawBox box)
-            {
-                var para = ParseBox(box.Name, box.DeclLines, box.PredLines, box.Line);
-                para.Text = string.Join("\n", box.DeclLines.Append("---").Concat(box.PredLines));
-                paras.Add(para);
-            }
-            else if (item is RawText t)
-                paras.AddRange(ParseText(t.Text, t.Line, schemaNames));
+            paras.AddRange(ParseRaw(item, schemaNames, inClass: false));
             foreach (var para in paras)
                 if (para.Kind is "schema" or "schemaexpr") schemaNames.Add(para.Name!);
         }
         return paras;
+    }
+
+    static List<Paragraph> ParseRaw(RawPara item, HashSet<string> schemaNames, bool inClass)
+    {
+        switch (item)
+        {
+            case RawBox box:
+            {
+                if (box.Role == "state") return [ParseState(box.DeclLines, box.PredLines, box.Line)];
+                var para = ParseBox(box.Name, box.DeclLines, box.PredLines, box.Line);
+                if (box.Role is "init" or "op") para.Kind = box.Role;
+                para.Text = string.Join("\n", box.DeclLines.Append("---").Concat(box.PredLines));
+                return [para];
+            }
+            case RawClass c:
+            {
+                List<string>? visible = null;
+                var parents = new List<(string, Dictionary<string, string>, int)>();
+                var members = new List<Paragraph>();
+                var localOps = new HashSet<string>();
+                foreach (var it in c.Items)
+                {
+                    if (it is RawVisible v)
+                    {
+                        if (visible != null) throw new ZSyntaxException($"line {v.Line}: class {c.Name} has two visible lists");
+                        visible = v.Names;
+                    }
+                    else if (it is RawInherit inh) parents.Add((inh.Name, inh.Renames, inh.Line));
+                    else
+                        foreach (var para in ParseRaw(it, [.. schemaNames, .. localOps], inClass: true))
+                        {
+                            members.Add(para);
+                            if (para.Kind is "op" or "opexpr") localOps.Add(para.Name!);
+                        }
+                }
+                return [new Paragraph { Kind = "class", Line = c.Line, Name = c.Name, Class = new ClassDef(c.Params, visible, parents, members) }];
+            }
+            case RawText t:
+                return inClass ? ParseClassText(t.Text, t.Line, schemaNames) : ParseText(t.Text, t.Line, schemaNames);
+            default:
+                throw new InvalidOperationException();
+        }
+    }
+
+    /// <summary>Whether an operation expression names one of the class's operations or uses an
+    /// Object-Z operator (so it is not an ordinary abbreviation).</summary>
+    static bool UsesOps(OpExpr e, HashSet<string> localOps) => e switch
+    {
+        OpRef r => localOps.Contains(r.Name),
+        OpAnd a => UsesOps(a.Left, localOps) || UsesOps(a.Right, localOps),
+        _ => true,
+    };
+
+    /// <summary>Local definitions inside a class: given sets, free types, abbreviations, and
+    /// operations defined by expression (Name == A and b.Op ...).</summary>
+    static List<Paragraph> ParseClassText(string text, int line, HashSet<string> localOps)
+    {
+        var p = new Parser(Lexer.Tokenize(text, line));
+        var output = new List<Paragraph>();
+        while (!p.Done())
+        {
+            int start = p.Peek().Line;
+            if (p.At("[") || p.Peek(1).Value == "::=")
+            {
+                if (p.At("["))
+                {
+                    p.Next();
+                    var names = new List<string> { p.Ident() };
+                    while (p.At(",")) { p.Next(); names.Add(p.Ident()); }
+                    p.Expect("]");
+                    output.Add(new Paragraph { Kind = "given", Line = start, Names = names });
+                }
+                else
+                {
+                    string ft = p.Ident();
+                    p.Expect("::=");
+                    var consts = new List<string> { p.Ident() };
+                    while (p.At("|")) { p.Next(); consts.Add(p.Ident()); }
+                    output.Add(new Paragraph { Kind = "freetype", Line = start, Name = ft, Names = consts });
+                }
+                continue;
+            }
+            string name = p.Ident();
+            p.Expect("==");
+            int save = p.Position;
+            ZSyntaxException? err = null;
+            try
+            {
+                var e = p.OpExpression();
+                if (p.Peek().Kind is not (TokKind.NL or TokKind.Eof)) throw p.Error("unexpected text after the operation expression");
+                if (UsesOps(e, localOps))
+                {
+                    output.Add(new Paragraph { Kind = "opexpr", Line = start, Name = name, Op = e });
+                    continue;
+                }
+            }
+            catch (ZSyntaxException ex)
+            {
+                if (ex.Message.Contains("not supported yet")) throw;
+                err = ex;
+            }
+            p.Position = save;
+            try
+            {
+                var def = p.Expr();
+                if (p.Peek().Kind is not (TokKind.NL or TokKind.Eof)) throw p.Error("unexpected text");
+                output.Add(new Paragraph { Kind = "define", Line = start, Name = name, Define = def });
+            }
+            catch (ZSyntaxException)
+            {
+                throw err ?? new ZSyntaxException($"line {start}: can't read the definition of {name}");
+            }
+        }
+        return output;
+    }
+
+    /// <summary>A class's state: declarations, then optionally a line 'Delta' and the secondary
+    /// (derived) variables, then the invariant.</summary>
+    static Paragraph ParseState(List<string> declLines, List<string> predLines, int line)
+    {
+        var primary = declLines;
+        var secondary = new List<string>();
+        int cut = -1;
+        for (int k = 0; k < declLines.Count && cut < 0; k++)
+            if (declLines[k].Split(';').Any(piece => piece.Trim() == "Delta")) cut = k;
+        if (cut >= 0)
+        {
+            int at = declLines[cut].IndexOf("Delta", StringComparison.Ordinal);
+            string before = declLines[cut][..at].TrimEnd().TrimEnd(';');
+            string after = declLines[cut][(at + 5)..].TrimStart().TrimStart(';');
+            primary = [.. declLines.Take(cut), before];
+            secondary = [after, .. declLines.Skip(cut + 1)];
+        }
+        var box = ParseBox("state", primary, predLines, line);
+        var sec = new List<Decl>();
+        if (secondary.Count > 0)
+        {
+            var p = new Parser(Lexer.Tokenize(string.Join("\n", secondary), line + cut));
+            sec = p.DeclList();
+            if (!p.Done()) throw p.Error("unexpected text in the secondary variables");
+        }
+        return new Paragraph
+        {
+            Kind = "state", Line = line, Name = "state", Decls = box.Decls, Pred = box.Pred, Secondary = sec,
+            Text = string.Join("\n", declLines.Append("---").Concat(predLines)),
+        };
     }
 }

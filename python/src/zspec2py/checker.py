@@ -19,10 +19,12 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .evaluator import (CrossType, Env, FiniteType, FunType, IntType, PowerType, SeqType,
-                        Undefined, Unevaluable, ZType, as_set, evaluate, from_py, holds,
-                        member, show, to_py_typed)
-from .spec import Schema, Spec, free_names, load_spec, snake, strip_decoration
+from . import evaluator
+from .evaluator import (HEAP, HEAP2, ClassType, CrossType, Env, FiniteType, FunType, IntType,
+                        ObjRef, PowerType, Seq, SeqType, Undefined, Unevaluable, ZType, as_set,
+                        evaluate, from_py, holds, member, show, to_py_typed)
+from .spec import (Schema, Spec, free_names, load_spec, load_spec_file, py_param, snake,
+                   strip_decoration)
 from .unparse import conjuncts, unparse
 
 
@@ -50,8 +52,8 @@ class Report:
             lines.append(f"  {k}: {v}")
         for f in self.failures:
             lines.append(f"- [{f['kind']}] {f['message']}")
-            for key in ("operation", "inputs", "before", "after", "outputs", "failed",
-                        "trace", "error"):
+            for key in ("operation", "inputs", "before", "after", "outputs", "objects",
+                        "failed", "trace", "error"):
                 if key in f and f[key] not in (None, [], {}):
                     val = f[key]
                     if isinstance(val, list):
@@ -80,17 +82,32 @@ def load_module(path: Path):
 TRUE = ("bool", True)
 
 
+def _mentions_after_object(pred):
+    """An attribute after the operation (a.x') or a promoted operation's after state."""
+    if not isinstance(pred, tuple) or not pred:
+        return False
+    if pred[0] == "dot" and pred[2].endswith("'"):
+        return True
+    return any(_mentions_after_object(c) for c in pred[1:] if isinstance(c, tuple))
+
+
 def explicit_pre(pred, after_names, drop=()):
     """Over-approximate the precondition: drop atoms mentioning after-state or outputs
-    (and any atom listed in drop)."""
+    (and any atom listed in drop). A promoted operation a.Op contributes its own
+    precondition."""
     k = pred[0]
+    if k == "promote":
+        return pred if pred[2] == "INIT" else ("promote", pred[1], pred[2], True)
+    if k == "dist":
+        body = explicit_pre(pred[3], after_names, drop)
+        return TRUE if body == TRUE else ("dist", pred[1], pred[2], body)
     if k in ("and", "or"):
         a = explicit_pre(pred[1], after_names, drop)
         b = explicit_pre(pred[2], after_names, drop)
         if k == "and":
             return b if a == TRUE else a if b == TRUE else ("and", a, b)
         return TRUE if TRUE in (a, b) else ("or", a, b)
-    if pred in drop or free_names(pred) & after_names:
+    if pred in drop or free_names(pred) & after_names or _mentions_after_object(pred):
         return TRUE
     return pred
 
@@ -130,6 +147,50 @@ def show_state(d):
     return {k: show(v) for k, v in d.items()}
 
 
+class Registry:
+    """Object-Z: the implementation's objects, numbered in the order the checker sees
+    them (Account#1, Account#2, ...). It keeps them alive, so ids stay unique."""
+
+    def __init__(self):
+        self.refs = {}
+        self.objs = []
+
+    def ref(self, obj):
+        r = self.refs.get(id(obj))
+        if r is None:
+            r = ObjRef(type(obj).__name__, len(self.objs) + 1, obj)
+            self.refs[id(obj)] = r
+            self.objs.append(obj)
+        return r
+
+
+def _owns(t):
+    if not isinstance(t, tuple) or not t:
+        return False
+    if t[0] == "prefix" and t[1] == "own":
+        return True
+    return any(_owns(c) for c in t[1:] if isinstance(c, tuple))
+
+
+def _refs_in(v):
+    if isinstance(v, ObjRef):
+        yield v
+    elif isinstance(v, (frozenset, tuple)):
+        for x in v:
+            yield from _refs_in(x)
+
+
+def show_heap_changes(before, after, skip=()):
+    out = []
+    for r in sorted(set(before) | set(after), key=lambda r: r.n):
+        if r in skip:
+            continue
+        a, b = before.get(r), after.get(r)
+        if a != b:
+            out.append(f"{r}: {show_state(a) if a else '(new)'} -> {show_state(b)}")
+    return out
+
+
 class Checker:
     def __init__(self, spec: Spec, module, pool: int = 4, seed: int = 0):
         if spec.state is None:
@@ -139,9 +200,18 @@ class Checker:
         self.rng = random.Random(seed)
         self.universe = {g: [f"{g}_{i}" for i in range(1, pool + 1)] for g in spec.given}
         self.report = Report()
-        self.state_vars = spec.state.var_names
+        self.oz = bool(getattr(spec, "classes", None))
+        self.target(spec.state, spec.init, spec.operations)
         self.refusal = getattr(module, "PreconditionError", None)
         self.consts = {}
+        self.registry = Registry()
+        self.heap = {}
+        self.near = set()  # objects the current state refers to
+
+    def target(self, state, init, ops):
+        """The class (state, Init, operations) being driven."""
+        self.cur_state, self.cur_init, self.cur_ops = state, init, ops
+        self.state_vars = state.var_names
 
     # environment
     def env(self, bindings):
@@ -208,7 +278,35 @@ class Checker:
             self.report.warn(f"skipped part of {what}: {e}")
             return True
 
+    def snapshot(self):
+        """Object-Z: the abstract state of every object seen so far (objects found in
+        abstract states are added as they turn up)."""
+        heap = {}
+        i = 0
+        while i < len(self.registry.objs):
+            obj = self.registry.objs[i]
+            r = self.registry.refs[id(obj)]
+            i += 1
+            cls = self.spec.classes.get(r.cls)
+            if cls is None:
+                raise TypeError(f"the state holds a {r.cls} object, but the spec has no "
+                                f"class {r.cls}")
+            st = obj.abstract_state()
+            if not isinstance(st, dict):
+                raise TypeError(f"{r.cls}.abstract_state() must return a dict")
+            names = cls.state.var_names
+            missing, extra = set(names) - set(st), set(st) - set(names)
+            if missing or extra:
+                raise TypeError(f"{r.cls}.abstract_state() keys mismatch: missing "
+                                f"{sorted(missing)}, unexpected {sorted(extra)}")
+            heap[r] = {k: from_py(st[k]) for k in names}
+        return heap
+
     def abstract(self, obj):
+        if self.oz:
+            root = self.registry.ref(obj)
+            self.heap = self.snapshot()
+            return dict(self.heap[root])
         st = obj.abstract_state()
         if not isinstance(st, dict):
             raise TypeError("abstract_state() must return a dict")
@@ -222,7 +320,7 @@ class Checker:
     def check_state(self, st, where, ctx):
         env = self.env(st)
         bad = []
-        for n, t in self.spec.state.decls:
+        for n, t in self.cur_state.decls:
             if not self._member(st[n], t, env):
                 bad.append(f"{n} = {show(st[n])} is not in {unparse(t)}")
                 hint = given_set_hint(st[n], t, self.spec)
@@ -231,19 +329,53 @@ class Checker:
         if bad:
             self.report.fail("type", f"state has ill-typed variables {where}", failed=bad, **ctx)
             return False
-        if not self._holds(self.spec.state.pred, env, "state invariant"):
+        if not self._holds(self.cur_state.pred, env, "state invariant"):
             self.report.fail("invariant", f"state invariant broken {where}",
-                             failed=failing_conjuncts(self.spec.state.pred, env), **ctx)
+                             failed=failing_conjuncts(self.cur_state.pred, env), **ctx)
             return False
         return True
 
-    def init_inputs(self):
+    def check_objects(self, heap, root, where, ctx):
+        """Object-Z: every other object satisfies its class's state schema, and each
+        object reached through an 'own' reference has exactly one owner."""
+        for r, st in heap.items():
+            if r == root:
+                continue
+            sch = self.spec.classes[r.cls].state
+            env = self.env({**st, HEAP: heap})
+            bad = [f"{r}.{n} = {show(st[n])} is not in {unparse(t)}"
+                   for n, t in sch.decls if not self._member(st[n], t, env)]
+            if bad:
+                self.report.fail("type", f"object {r} has ill-typed variables {where}",
+                                 failed=bad, **ctx)
+                return False
+            if not self._holds(sch.pred, env, f"invariant of {r.cls}"):
+                self.report.fail("invariant", f"invariant of {r} broken {where}",
+                                 failed=[f"{r}: {c}" for c in failing_conjuncts(sch.pred, env)],
+                                 **ctx)
+                return False
+        owners = {}
+        for r, st in heap.items():
+            cls = self.spec.classes[r.cls]
+            for n, t in cls.state.decls:
+                if _owns(t):
+                    for x in set(_refs_in(st[n])):
+                        owners.setdefault(x, []).append(f"{r}.{n}")
+        for x, who in sorted(owners.items(), key=lambda kv: kv[0].n):
+            if len(who) > 1:
+                self.report.fail("containment", f"{x} is owned twice {where}: by "
+                                 + " and ".join(who), **ctx)
+                return False
+        return True
+
+    def init_inputs(self, init=None, state_vars=None):
         """Random inputs for Init (e.g. s? in InitGame) that satisfy its explicit
         precondition. Returns (Z bindings, Python keyword arguments)."""
-        init = self.spec.init
+        init = self.cur_init if init is None else init
+        state_vars = self.state_vars if state_vars is None else state_vars
         if init is None or not init.inputs():
             return {}, {}
-        after = {n + "'" for n in self.state_vars} | {n for n, _ in init.outputs()}
+        after = {n + "'" for n in state_vars} | {n for n, _ in init.outputs()}
         pre = explicit_pre(init.pred, after)
         env = self.env({})
         for _ in range(200):
@@ -255,13 +387,35 @@ class Checker:
         else:
             self.report.warn(f"could not find inputs satisfying {unparse(pre)}; "
                              f"using unchecked ones")
-        py = {strip_decoration(n): to_py_typed(b[n], evaluate(t, env.child(b)))
+        py = {py_param(n): to_py_typed(b[n], evaluate(t, env.child(b)))
               for n, t in init.inputs()}
         return b, py
+
+    def fresh(self, ty):
+        """Object-Z: a new object for an input of class type, made with its class's
+        constructor (a subclass's, for poly C)."""
+        name = self.rng.choice(sorted(ty.classes()))
+        pycls = getattr(self.mod, name, None)
+        if pycls is None:
+            raise Unevaluable(f"the module has no class {name}")
+        cls = self.spec.classes[name]
+        _, py = self.init_inputs(cls.init, cls.state.var_names)
+        obj = pycls(**py)
+        return self.registry.ref(obj)
 
     # random values
     def gen(self, ty, depth=0):
         r = self.rng
+        if isinstance(ty, ClassType):
+            # mostly objects the state refers to, sometimes any other, sometimes new
+            near = sorted({x for x in self.near if ty.contains(x)}, key=lambda x: x.n)
+            existing = sorted((x for x in self.heap if ty.contains(x)), key=lambda x: x.n)
+            roll = r.random()
+            if near and roll < 0.6:
+                return r.choice(near)
+            if existing and roll < 0.85:
+                return r.choice(existing)
+            return self.fresh(ty)
         if isinstance(ty, FiniteType):
             return r.choice(ty.elems)
         if isinstance(ty, frozenset):
@@ -297,25 +451,75 @@ class Checker:
         rep = self.report
         if not self.setup_constants():
             return rep
-        cls = getattr(self.mod, self.spec.state.name, None)
-        if cls is None:
-            rep.fail("interface", f"module has no class {self.spec.state.name}")
-            return rep
-        ops = self.spec.operations
+        if not self.oz:
+            return self.run_target(runs, steps)
+        # Object-Z: each class on its own, in the order written, then the system class
+        prev = evaluator.OBJECT_HOOK
+        evaluator.OBJECT_HOOK = self.registry_ref
+        try:
+            # every class's interface first, so one report lists everything missing
+            for name, cls in self.spec.classes.items():
+                self.interface(name, cls.operations, cls.parents)
+            if not rep.ok:
+                return rep
+            stats = {}
+            order = [c for c in self.spec.classes if c != self.spec.system] + [self.spec.system]
+            for name in order:
+                cls = self.spec.classes[name]
+                self.target(cls.state, cls.init, cls.operations)
+                self.run_target(runs, steps)
+                stats[name] = rep.stats
+                if not rep.ok:
+                    break
+            rep.stats = stats
+        finally:
+            evaluator.OBJECT_HOOK = prev
+        return rep
+
+    def registry_ref(self, obj):
+        return self.registry.ref(obj)
+
+    def interface(self, name, ops, parents=()):
+        """The implementation's class for a spec class and its operation methods, or
+        None after reporting what is missing."""
+        rep = self.report
+        cls = getattr(self.mod, name, None)
+        if not isinstance(cls, type):
+            rep.fail("interface", f"module has no class {name}",
+                     **({"operation": name} if self.oz else {}))
+            return None
+        ok = True
+        for parent in parents:
+            pcls = getattr(self.mod, parent, None)
+            if isinstance(pcls, type) and not issubclass(cls, pcls):
+                rep.fail("interface", f"class {name} must inherit from {parent}, as the "
+                                      f"spec's class {name} does", operation=name)
+                ok = False
         methods = {}
         for op in ops:
             m = snake(op.name)
-            if not hasattr(cls, m):
-                rep.fail("interface", f"class {cls.__name__} has no method {m}() "
-                                      f"for operation {op.name}")
+            if not callable(getattr(cls, m, None)):
+                rep.fail("interface", f"class {name} has no method {m}() "
+                                      f"for operation {op.name}",
+                         **({"operation": f"{name}.{op.name}"} if self.oz else {}))
+                ok = False
             methods[op.name] = m
-        if not rep.ok:
+        return (cls, methods) if ok else None
+
+    def run_target(self, runs, steps):
+        rep = self.report
+        found = self.interface(self.cur_state.name, self.cur_ops)
+        if found is None:
             return rep
+        cls, methods = found
+        ops = self.cur_ops
         calls = {op.name: 0 for op in ops}
         refusals = {op.name: 0 for op in ops}
         checked = 0
         for run in range(runs):
             trace = []
+            self.registry = Registry()
+            self.heap = {}
             init_in, py_init = self.init_inputs()
             call = f"{cls.__name__}({', '.join(f'{k}={v!r}' for k, v in py_init.items())})"
             try:
@@ -329,14 +533,20 @@ class Checker:
             ctx = {"trace": [call]}
             if not self.check_state(st, "after initialisation", ctx):
                 return rep
-            if self.spec.init is not None:
-                env = self.env({**init_in, **{n + "'": v for n, v in st.items()}})
-                if not self._holds(self.spec.init.pred, env, self.spec.init.name):
+            if self.oz:
+                root = self.registry.ref(obj)
+                if not self.check_objects(self.heap, root, "after initialisation", ctx):
+                    return rep
+            init = self.cur_init
+            if init is not None:
+                env = self.env({**init_in, **{n + "'": v for n, v in st.items()},
+                                **({HEAP: self.heap, HEAP2: self.heap} if self.oz else {})})
+                if not self._holds(init.pred, env, init.name):
                     rep.fail("init", f"{call}: initial state does not satisfy "
-                                     f"{self.spec.init.name}",
+                                     f"{self._label(init.name)}",
                              inputs={k: show(v) for k, v in init_in.items()},
                              after=show_state(st),
-                             failed=failing_conjuncts(self.spec.init.pred, env))
+                             failed=failing_conjuncts(init.pred, env))
                     return rep
             for step in range(steps):
                 if not ops:
@@ -352,28 +562,52 @@ class Checker:
                      "calls": calls, "refusals": refusals}
         for op in ops:
             if calls[op.name] and refusals[op.name] == calls[op.name]:
-                rep.warn(f"{op.name} refused every call; its success path was never tested")
+                rep.warn(f"{self._label(op.name)} refused every call; its success path was "
+                         f"never tested")
         return rep
+
+    def _label(self, name):
+        """An operation's name in reports: Class.Op for Object-Z."""
+        return f"{self.cur_state.name}.{name}" if self.oz else name
 
     def step(self, obj, op: Schema, method, st, trace, calls, refusals):
         rep = self.report
-        pre_env = self.env(st)
+        heap = self.heap
+        pre_env = self.env({**st, **({HEAP: heap} if self.oz else {})})
+        after_names = {n + "'" for n in self.state_vars} | {n for n, _ in op.outputs()}
         inputs = {}
+        # Object-Z: objects picked at random rarely meet a precondition such as
+        # from? in accts, so usually try a few times for inputs that do
+        attempts = 12 if self.oz and self.rng.random() < 0.8 else 1
+        self.near = {x for v in st.values() for x in _refs_in(v)}
         try:
-            for n, t in op.inputs():
-                inputs[n] = self.gen(evaluate(t, pre_env.child(inputs)))
+            for attempt in range(attempts):
+                inputs = {}
+                for n, t in op.inputs():
+                    inputs[n] = self.gen(evaluate(t, pre_env.child(inputs)))
+                if self.oz:
+                    self.heap = heap = self.snapshot()  # new objects made for inputs
+                    pre_env = self.env({**st, HEAP: heap})
+                    pre = explicit_pre(op.pred, after_names)
+                    if self._holds(pre, pre_env.child(inputs), f"precondition of {op.name}"):
+                        break
         except (Unevaluable, Undefined) as e:
-            rep.warn(f"could not generate inputs for {op.name}: {e}")
+            rep.warn(f"could not generate inputs for {self._label(op.name)}: {e}")
             self.last_state = st
             return True
         py_inputs = {}
         for n, t in op.inputs():
             ty = evaluate(t, pre_env.child(inputs))
-            py_inputs[strip_decoration(n)] = to_py_typed(inputs[n], ty)
-        call = f"{method}({', '.join(f'{k}={v!r}' for k, v in py_inputs.items())})"
+            py_inputs[py_param(n)] = to_py_typed(inputs[n], ty)
+        shown = {k: (show(self.registry.ref(v)) if self.oz and hasattr(v, "abstract_state")
+                     else repr(v)) for k, v in py_inputs.items()}
+        call = f"{method}({', '.join(f'{k}={v}' for k, v in shown.items())})"
+        if self.oz:
+            call = f"{self.registry.ref(obj)}.{call}"
         trace.append(call)
         calls[op.name] += 1
-        ctx = {"operation": op.name, "inputs": {k: show(v) for k, v in inputs.items()},
+        ctx = {"operation": self._label(op.name),
+               "inputs": {k: show(v) for k, v in inputs.items()},
                "before": show_state(st), "trace": list(trace)}
         refused = False
         try:
@@ -392,7 +626,12 @@ class Checker:
             rep.fail("crash", f"abstract_state() failed after {call}: {e}", **ctx)
             return False
         ctx["after"] = show_state(new)
-        after_names = {n + "'" for n in self.state_vars} | {n for n, _ in op.outputs()}
+        heap2 = self.heap
+        root = self.registry.ref(obj) if self.oz else None
+        if self.oz:
+            changes = show_heap_changes(heap, heap2, skip={root})
+            if changes:
+                ctx["objects"] = changes
         if refused:
             refusals[op.name] += 1
             pre = explicit_pre(op.pred, after_names)
@@ -400,7 +639,7 @@ class Checker:
                 rep.fail("refusal", f"{call} raised PreconditionError although the "
                                     f"precondition of {op.name} holds", **ctx)
                 return False
-            if new != st:
+            if new != st or (self.oz and any(heap.get(r) != v for r, v in heap2.items())):
                 rep.fail("refusal", f"{call} changed the state before refusing", **ctx)
                 return False
             self.last_state = new
@@ -431,7 +670,11 @@ class Checker:
                           **{k: "(omitted)" for k in omitted}}
         if not self.check_state(new, f"after {call}", ctx):
             return False
-        env = pre_env.child({**inputs, **outs, **{n + "'": v for n, v in new.items()}})
+        if self.oz and not self.check_objects(heap2, root, f"after {call}", ctx):
+            return False
+        env = pre_env.child({**inputs, **outs, **{n + "'": v for n, v in new.items()},
+                             **({HEAP2: heap2} if self.oz else {})})
+        env.touched = set()
         for n, v in outs.items():
             t = out_types[n]
             if not self._member(v, t, env):
@@ -450,9 +693,19 @@ class Checker:
                          failed=detail, **ctx)
                 return False
         elif not self._holds(op.pred, env, op.name):
-            rep.fail("postcondition", f"{call} does not satisfy {op.name}",
+            rep.fail("postcondition", f"{call} does not satisfy {self._label(op.name)}",
                      failed=failing_conjuncts(op.pred, env), **ctx)
             return False
+        if self.oz:
+            # the frame: objects the operation did not apply an operation to stay put
+            stray = [r for r in sorted(heap, key=lambda r: r.n)
+                     if r != root and r in heap2 and heap[r] != heap2[r]
+                     and r not in env.touched]
+            if stray:
+                rep.fail("frame", f"{call} changed {', '.join(map(str, stray))}, but "
+                                  f"{self._label(op.name)} applies no operation to "
+                                  f"{'it' if len(stray) == 1 else 'them'}", **ctx)
+                return False
         self.last_state = new
         return True
 
@@ -461,8 +714,8 @@ def check(spec: Spec, module, runs=30, steps=20, seed=0, pool=4) -> Report:
     return Checker(spec, module, pool=pool, seed=seed).run(runs=runs, steps=steps)
 
 
-def check_file(spec_path, impl_path, **kw) -> Report:
-    spec = load_spec(Path(spec_path).read_text(encoding="utf-8"))
+def check_file(spec_path, impl_path, dialect=None, **kw) -> Report:
+    spec = load_spec_file(spec_path, dialect)
     try:
         mod = load_module(Path(impl_path))
     except Exception:

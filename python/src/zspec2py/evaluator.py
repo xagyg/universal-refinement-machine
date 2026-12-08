@@ -7,12 +7,15 @@ Value representation
   sets/relations  frozenset (relations and functions are sets of 2-tuples)
   sequences       Seq (a tuple subclass; Z sequences are functions 1..n -> T)
   tuples/pairs    tuple
+  objects         ObjRef (Object-Z): an opaque reference; the checker's heap maps it
+                  to the object's abstract state
 Type constructors (P T, A -+> B, seq T, N, given sets...) evaluate to lazy
 ZType objects that support membership and, when finite, enumeration.
 """
 from __future__ import annotations
 
 import itertools
+from dataclasses import dataclass, field
 
 
 class Unevaluable(Exception):
@@ -28,12 +31,33 @@ class Seq(tuple):
         return "<" + ", ".join(map(show, self)) + ">"
 
 
+@dataclass(frozen=True)
+class ObjRef:
+    """A reference to an object of an Object-Z class. Equality is identity (n)."""
+    cls: str
+    n: int
+    obj: object = field(default=None, compare=False, hash=False, repr=False)
+
+    def __repr__(self):
+        return f"{self.cls}#{self.n}"
+
+
+# Set by the checker while it runs an Object-Z spec: turns an implementation's object
+# into its ObjRef (registering it on first sight).
+OBJECT_HOOK = None
+
+HEAP = "@heap"  # env binding: ObjRef -> {variable: value}, before the operation
+HEAP2 = "@heap'"  # the same, after the operation
+
+
 # -- conversions ---------------------------------------------------------------
 
 def from_py(v):
     """Convert an implementation's value to the evaluator's representation."""
     if isinstance(v, bool):
         return v
+    if OBJECT_HOOK is not None and hasattr(v, "abstract_state") and not isinstance(v, type):
+        return OBJECT_HOOK(v)
     if isinstance(v, dict):
         return frozenset((from_py(k), from_py(x)) for k, x in v.items())
     if isinstance(v, (set, frozenset)):
@@ -49,6 +73,8 @@ def from_py(v):
 
 def to_py(v):
     """Convert to plain Python values for calling the implementation."""
+    if isinstance(v, ObjRef):
+        return v.obj
     if isinstance(v, Seq):
         return [to_py(x) for x in v]
     if isinstance(v, frozenset):
@@ -252,6 +278,41 @@ class SeqType(ZType):
         return all(member(x, self.base) for x in v)
 
 
+class ClassType(ZType):
+    """An Object-Z class used as a type: references to its objects (exactly that class,
+    or with poly, the class or any class that inherits from it). It enumerates the
+    objects of the heap in scope."""
+
+    def __init__(self, spec, cls, heap=None, poly=False):
+        self.spec, self.cls, self.heap, self.poly = spec, cls, heap, poly
+        self.name = ("poly " if poly else "") + cls
+
+    def classes(self):
+        if not self.poly:
+            return {self.cls}
+        return {c for c in self.spec.classes if self.cls in ancestors(self.spec, c)}
+
+    def contains(self, v):
+        return isinstance(v, ObjRef) and v.cls in self.classes()
+
+    def enumerate(self):
+        if self.heap is None:
+            raise Unevaluable(f"no objects of {self.cls} in scope")
+        return sorted((r for r in self.heap if self.contains(r)), key=lambda r: r.n)
+
+
+def ancestors(spec, cls):
+    """The class and every class it inherits from, directly or not."""
+    out, todo = set(), [cls]
+    while todo:
+        c = todo.pop()
+        if c in out or c not in spec.classes:
+            continue
+        out.add(c)
+        todo.extend(spec.classes[c].parents)
+    return out
+
+
 class BoolType(FiniteType):
     """BOOL: matches Python True/False (and only real bools, not 0/1)."""
 
@@ -302,9 +363,12 @@ class Env:
         self.universe = universe  # given set name -> list of atoms
         self.cache = {}
 
+    touched = None  # Object-Z: set of ObjRefs whose promoted operation held
+
     def child(self, extra):
         e = Env(self.spec, {**self.b, **extra}, self.universe)
-        e.cache = self.cache
+        e.cache = self.cache if not any(k in (HEAP, HEAP2) for k in extra) else {}
+        e.touched = self.touched
         return e
 
     def lookup(self, name):
@@ -328,6 +392,8 @@ class Env:
             v = name
         elif name in spec.defines:
             v = evaluate(spec.defines[name], self)
+        elif name in getattr(spec, "classes", {}):
+            v = ClassType(spec, name, self.b.get(HEAP))
         else:
             raise Undefined(f"unknown name {name!r}")
         self.cache[name] = v
@@ -364,6 +430,10 @@ def holds(pred, env: Env) -> bool:
             return _rel(pred, env)
         except Undefined:
             return False
+    if kind == "promote":
+        return _promote(pred, env)
+    if kind == "dist":
+        return _dist(pred, env)
     if kind == "schemaref":
         raise Unevaluable(f"schema reference {pred[1]!r} used as a predicate")
     raise Unevaluable(f"not a predicate: {kind}")
@@ -516,6 +586,12 @@ def _prefix(node, env):
         return PowerType(v, nonempty=True, finite_only=True)
     if op in ("seq", "seq1", "iseq"):
         return SeqType(v, op)
+    if op == "own":
+        return v  # containment is checked on the heap, not by membership
+    if op == "poly":
+        if not isinstance(v, ClassType):
+            raise Undefined(f"poly needs a class, not {show(v)}")
+        return ClassType(v.spec, v.cls, v.heap, poly=True)
     if op == "#":
         if isinstance(v, (frozenset, Seq)):
             return len(v)
@@ -589,8 +665,74 @@ def _ite(node, env):
     return evaluate(node[2] if holds(node[1], env) else node[3], env)
 
 
+def _deref(node, env, primed=False):
+    r = evaluate(node, env)
+    if not isinstance(r, ObjRef):
+        raise Undefined(f"{show(r)} is not an object")
+    heap = env.b.get(HEAP2 if primed else HEAP)
+    if heap is None:
+        raise Unevaluable("object state is not available here")
+    if r not in heap:
+        raise Undefined(f"{show(r)} is not a live object")
+    return r, heap[r]
+
+
+def _dot(node, env):
+    """a.x: attribute x of the object a, before the operation; a.x' after it."""
+    _, obj, attr = node
+    primed = attr.endswith("'")
+    name = attr.rstrip("'")
+    r, st = _deref(obj, env, primed)
+    cls = env.spec.classes[r.cls]
+    if not cls.is_visible(name):
+        raise Undefined(f"{name} is not visible in class {r.cls}")
+    if name in st:
+        return st[name]
+    for decls, _ in cls.constants:
+        if any(n == name for n, _ in decls):
+            return env.lookup(name)
+    raise Undefined(f"class {r.cls} has no attribute {name}")
+
+
+def _promote(node, env):
+    """a.Op (or a.INIT): the operation of a's own class holds for a's state before and
+    after, with the inputs and outputs shared by name. pre=True checks only its
+    precondition (the conjuncts that mention no after-state or output)."""
+    _, obj, opname, pre = node
+    if opname == "INIT":
+        r, st = _deref(obj, env, primed=False)
+        cls = env.spec.classes[r.cls]
+        b = {**st, **{n + "'": v for n, v in st.items()}}
+        return holds(cls.init.pred, env.child(b))
+    r, st = _deref(obj, env)
+    cls = env.spec.classes[r.cls]
+    sch = cls.op_schemas.get(opname)
+    if sch is None:
+        raise Undefined(f"class {r.cls} has no operation {opname}")
+    b = dict(st)
+    if pre:
+        from .checker import explicit_pre
+        after = {n + "'" for n in st} | {n for n, _ in sch.outputs()}
+        return holds(explicit_pre(sch.pred, after), env.child(b))
+    _, st2 = _deref(obj, env, primed=True)
+    b.update({n + "'": v for n, v in st2.items()})
+    ok = holds(sch.pred, env.child(b))
+    if ok and env.touched is not None:
+        env.touched.add(r)
+    return ok
+
+
+def _dist(node, env):
+    """Distributed operation: 'and x : S @ Op' holds Op for every x in S (the set
+    evaluated before the operation); '[] x : S @ Op' for one of them."""
+    _, q, decls, body = node
+    results = (holds(body, env.child(b)) for b in bindings_for(decls, env))
+    return all(results) if q == "and" else any(results)
+
+
 _EVAL = {
     "name": _name,
+    "dot": _dot,
     "num": lambda n, e: n[1],
     "neg": lambda n, e: -evaluate(n[1], e),
     "tuple": lambda n, e: tuple(evaluate(x, e) for x in n[1]),

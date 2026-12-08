@@ -53,6 +53,9 @@ public static class Unparse
             case "cross": return string.Join(" cross ", n.Kids.Select(Text));
             case "ite": return $"(if {Text(n[0])} then {Text(n[1])} else {Text(n[2])})";
             case "schemaref": return n.S!;
+            case "dot": return $"{Text(n[0])}.{n.S}";
+            case "promote": return (n.Bool ? "pre " : "") + $"{Text(n[0])}.{n.S}";
+            case "dist": return $"({n.S} {DeclsText(n.Decls)} @ {Text(n[0])})";
             default: return n.Dump();
         }
     }

@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .spec import Spec, load_spec, snake, strip_decoration
+from .spec import Spec, dialect_for, load_spec, py_param, snake, strip_decoration
 from .unparse import unparse
 
 MODEL = "claude-opus-5-5"
@@ -49,6 +49,9 @@ REPRESENTATION = """Value representation used by the harness (for inputs, output
 - relations (A <-> B): set of (a, b) tuples
 - sequences (seq T): list
 - tuples (A cross B) and maplets: tuple
+- objects of a class (Object-Z, a : C, own C, poly C): the Python object itself;
+  abstract_state() returns the objects, not copies or ids, and = between objects is
+  identity
 
 Outputs that the case taken leaves unconstrained (e.g. date! in an error branch of a
 schema disjunction such as (FindBirthday and Success) or NotKnown): leave the key out of
@@ -57,31 +60,14 @@ only has the elements it received as inputs or holds in its state."""
 
 
 def interface_text(spec: Spec) -> str:
-    st = spec.state
-    lines = [f"class {st.name}:"]
-    init_in = spec.init.inputs() if spec.init else []
-    params = "".join(f", {strip_decoration(n)}" for n, _ in init_in)
-    lines.append(f"    def __init__(self{params}):  # establishes "
-                 f"{spec.init.name if spec.init else 'the initial state'}")
-    for n, t in init_in:
-        lines.append(f"        #   input  {strip_decoration(n)} ({n}) : {unparse(t)}")
-    lines.append("    def abstract_state(self) -> dict:  # keys and Z types:")
-    for n, t in st.decls:
-        lines.append(f"        #   {n!r}: {unparse(t)}")
-    for op in spec.operations:
-        params = ", ".join(f"{strip_decoration(n)}" for n, _ in op.inputs())
-        sig = f"    def {snake(op.name)}(self{', ' + params if params else ''})"
-        outs = op.outputs()
-        ret = ("dict with keys " + ", ".join(repr(strip_decoration(n)) for n, _ in outs)
-               + (" (omit a key when the case taken leaves it unconstrained)"
-                  if len(outs) > 1 else "")
-               if outs else "None")
-        lines.append(f"{sig}  # implements {op.name}; returns {ret}")
-        for n, t in op.inputs():
-            lines.append(f"        #   input  {strip_decoration(n)} ({n}) : {unparse(t)}")
-        for n, t in outs:
-            lines.append(f"        #   output {strip_decoration(n)!r} ({n}) : {unparse(t)}")
-    text = "\n".join(lines)
+    if getattr(spec, "classes", None):
+        # Object-Z: one Python class per spec class, parents first
+        parts = []
+        for name, cls in spec.classes.items():
+            parts.append(_class_text(cls.state, cls.init, cls.operations, cls.parents))
+        text = "\n\n".join(parts)
+    else:
+        text = _class_text(spec.state, spec.init, spec.operations, [])
     if spec.constants:
         text = ("CONSTANTS = {...}  # module-level dict with a value for each axiomatic "
                 "constant, satisfying its predicate:\n" +
@@ -90,21 +76,83 @@ def interface_text(spec: Spec) -> str:
     return text
 
 
+def _class_text(st, init, ops, parents) -> str:
+    lines = [f"class {st.name}{'(' + ', '.join(parents) + ')' if parents else ''}:"]
+    init_in = init.inputs() if init else []
+    params = "".join(f", {py_param(n)}" for n, _ in init_in)
+    lines.append(f"    def __init__(self{params}):  # establishes "
+                 f"{init.name if init else 'the initial state'}")
+    for n, t in init_in:
+        lines.append(f"        #   input  {py_param(n)} ({n}) : {unparse(t)}")
+    lines.append("    def abstract_state(self) -> dict:  # keys and Z types:")
+    for n, t in st.decls:
+        lines.append(f"        #   {n!r}: {unparse(t)}")
+    for op in ops:
+        params = ", ".join(f"{py_param(n)}" for n, _ in op.inputs())
+        sig = f"    def {snake(op.name)}(self{', ' + params if params else ''})"
+        outs = op.outputs()
+        ret = ("dict with keys " + ", ".join(repr(strip_decoration(n)) for n, _ in outs)
+               + (" (omit a key when the case taken leaves it unconstrained)"
+                  if len(outs) > 1 else "")
+               if outs else "None")
+        lines.append(f"{sig}  # implements {op.name}; returns {ret}")
+        for n, t in op.inputs():
+            lines.append(f"        #   input  {py_param(n)} ({n}) : {unparse(t)}")
+        for n, t in outs:
+            lines.append(f"        #   output {strip_decoration(n)!r} ({n}) : {unparse(t)}")
+    return "\n".join(lines)
+
+
 def precondition_notes(spec: Spec) -> str:
     from .checker import explicit_pre
     from .unparse import conjuncts
-    inv = tuple(conjuncts(spec.state.pred))
+    if getattr(spec, "classes", None):
+        targets = [(c.state, c.operations) for c in spec.classes.values()]
+    else:
+        targets = [(spec.state, spec.operations)]
     out = []
-    after = lambda op: {n + "'" for n in spec.state.var_names} | {n for n, _ in op.outputs()}
-    for op in spec.operations:
-        pre = explicit_pre(op.pred, after(op), inv)
-        out.append(f"- {op.name}: explicit precondition (raise PreconditionError when false) "
-                   f"is: {unparse(pre)}" if pre != ("bool", True) else
-                   f"- {op.name}: total, never raise PreconditionError")
+    for state, ops in targets:
+        inv = tuple(conjuncts(state.pred))
+        for op in ops:
+            after = {n + "'" for n in state.var_names} | {n for n, _ in op.outputs()}
+            pre = explicit_pre(op.pred, after, inv)
+            label = f"{state.name}.{op.name}" if len(targets) > 1 else op.name
+            out.append(f"- {label}: explicit precondition (raise PreconditionError when "
+                       f"false) is: {unparse(pre)}" if pre != ("bool", True) else
+                       f"- {label}: total, never raise PreconditionError")
+    if len(targets) > 1:
+        out.append("('pre a.Op' is the precondition of operation Op of the object a.)")
     return "\n".join(out)
 
 
+OBJECTZ_RULES = """Object-Z rules (the specification is written in Object-Z; see the classes):
+- Write one Python class per spec class, with the names and inheritance in the
+  interface. The harness checks each class on its own, then the system class {system}.
+- Inherited operations: a class that redefines an inherited operation (op Withdraw
+  in both Account and Savings) must satisfy BOTH predicates, the parent's and its own,
+  because Object-Z conjoins them.
+- a.Op in an operation means calling Op on the object a. When an operation applies
+  several operations (from?.Withdraw and to?.Deposit, or and a : accts @ a.Deposit,
+  which applies Deposit to every object in accts), check every precondition first and
+  raise PreconditionError before changing anything if one fails.
+- Objects the operation does not apply an operation to must not change, and an
+  operation that raises PreconditionError must leave every object unchanged.
+- own C: the object is held by this object and by nothing else; never put it in two
+  owners. poly C: an object of class C or of any class that inherits from C.
+- A || B: A and B happen together, and an output x! of one is the input x? of the
+  other (not an input or output of the combined operation). A ||! B: the same, but x!
+  stays an output. A ;; B: A, then B from the state A left, with A's output x! as B's
+  input x?. A [] B: whichever of A or B is enabled.
+- Operations that are not visible are not called by the harness; write them as private
+  helpers (_name) if you need them.
+- Inputs whose names are Python keywords get a trailing underscore: from? is from_.
+- Inputs of class type are objects the harness made with the class's constructor, or
+  objects already in the state."""
+
+
 def first_prompt(spec: Spec, spec_text: str) -> str:
+    if getattr(spec, "classes", None):
+        return objectz_prompt(spec, spec_text)
     return f"""Implement this Z specification as a Python module.
 
 <specification>
@@ -126,6 +174,40 @@ holds before a call:
 {precondition_notes(spec)}
 
 Write the complete module."""
+
+
+def objectz_prompt(spec: Spec, spec_text: str) -> str:
+    return f"""Implement this Object-Z specification as a Python module.
+
+<specification>
+{spec_text.strip()}
+</specification>
+
+The harness expects exactly this interface (classes {', '.join(spec.classes)}; the
+system class is {spec.system}):
+
+<interface>
+{interface_text(spec)}
+</interface>
+
+{REPRESENTATION}
+
+{OBJECTZ_RULES.format(system=spec.system)}
+
+Preconditions, as the harness computes them from the schemas (conjuncts that mention
+no after-state or output). Each class's invariant is included and always holds before
+a call:
+{precondition_notes(spec)}
+
+Write the complete module."""
+
+
+def steps_checked(report: dict) -> int:
+    """Steps checked: one number for Z, summed over the classes for Object-Z."""
+    st = report.get("stats", {})
+    if "steps_checked" in st:
+        return st["steps_checked"]
+    return sum(v.get("steps_checked", 0) for v in st.values() if isinstance(v, dict))
 
 
 def driver_prompt(spec: Spec) -> str:
@@ -260,18 +342,20 @@ class OllamaBackend:
 
 
 def generate(spec_path, out_path, *, max_rounds=4, runs=40, steps=25, seed=0,
-             effort="high", client=None, backend=None, log=print) -> dict:
+             effort="high", client=None, backend=None, log=print, dialect=None) -> dict:
     """A '%% driver:' annotation in the spec also asks for a main()."""
     spec_path = Path(spec_path)
     out_path = Path(out_path)
     spec_text = spec_path.read_text(encoding="utf-8")
-    spec = load_spec(spec_text)
+    dialect = dialect_for(spec_path, dialect)
+    spec = load_spec(spec_text, dialect)
     if spec.state is None:
         raise SystemExit("error: no state schema found (no operation uses Delta or Xi)")
     if backend is None:
         backend = ClaudeBackend(client=client, effort=effort)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    spec_copy = out_path.with_suffix(".z")
+    # the copy keeps the dialect: .oz for Object-Z, .z otherwise
+    spec_copy = out_path.with_suffix(".oz" if dialect == "objectz" else ".z")
     if spec_copy.resolve() != spec_path.resolve():
         spec_copy.write_text(spec_text, encoding="utf-8")
 
@@ -305,7 +389,7 @@ def generate(spec_path, out_path, *, max_rounds=4, runs=40, steps=25, seed=0,
                              "complete module including them, keeping the class unchanged."})
             continue
         if report.get("ok"):
-            log(f"  PASS ({report.get('stats', {}).get('steps_checked', 0)} steps checked)")
+            log(f"  PASS ({steps_checked(report)} steps checked)")
             break
         for f in report.get("failures", [])[:3]:
             log(f"  FAIL [{f.get('kind')}] {f.get('message')}")

@@ -62,6 +62,9 @@ public static class Generator
         - relations (A <-> B): HashSet<(A, B)>
         - sequences (seq T): List<T>
         - tuples (A cross B) and maplets: value tuples (A, B)
+        - objects of a class (Object-Z, a : C, own C, poly C): the C# object itself;
+          AbstractState() returns the objects, not copies or ids, and = between objects is
+          identity
         AbstractState() and operations with outputs return Dictionary<string, object?>.
 
         Outputs that the case taken leaves unconstrained (e.g. date! in an error branch of a
@@ -80,8 +83,10 @@ public static class Generator
                 if (t.S == spec.BoolType) return "bool";
                 if (spec.Given.Contains(t.S!) || spec.FreeTypes.ContainsKey(t.S!)) return "string";
                 if (spec.Defines.TryGetValue(t.S!, out var def)) return ClrType(def, spec);
+                if (spec.Classes.ContainsKey(t.S!)) return t.S!;
                 return "object";
             case "bin" when t.S == "..": return "long";
+            case "prefix" when t.S is "own" or "poly": return ClrType(t[0]!, spec);
             case "prefix" when t.S is "P" or "P1" or "F" or "F1": return $"HashSet<{ClrType(t[0]!, spec)}>";
             case "prefix" when t.S is "seq" or "seq1" or "iseq": return $"List<{ClrType(t[0]!, spec)}>";
             case "arrow" when t.S == "<->": return $"HashSet<({ClrType(t[0]!, spec)}, {ClrType(t[1]!, spec)})>";
@@ -106,18 +111,35 @@ public static class Generator
             sb.AppendLine();
         }
         sb.AppendLine("public class PreconditionException : Exception { public PreconditionException(string message) : base(message) { } }");
-        sb.AppendLine();
-        sb.AppendLine($"public class {st.Name}");
+        if (spec.Classes.Count > 0)
+            // Object-Z: one C# class per spec class, parents first
+            foreach (var cls in spec.Classes.Values)
+            {
+                sb.AppendLine();
+                ClassText(sb, spec, cls.State!, cls.Init, cls.Operations, cls.Parents);
+            }
+        else
+        {
+            sb.AppendLine();
+            ClassText(sb, spec, st, spec.Init, spec.Operations, []);
+        }
+        return sb.ToString().TrimEnd();
+    }
+
+    static void ClassText(StringBuilder sb, Spec spec, Schema st, Schema? init, List<Schema> ops, List<string> parents)
+    {
+        // a subclass redeclares its methods, so the harness finds them whichever class it drives
+        sb.AppendLine($"public class {st.Name}" + (parents.Count > 0 ? " : " + string.Join(", ", parents) : ""));
         sb.AppendLine("{");
-        var initIn = spec.Init?.Inputs ?? [];
+        var initIn = init?.Inputs ?? [];
         string ps = string.Join(", ", initIn.Select(i => $"{ClrType(i.Type, spec)} {Spec.Param(i.Name)}"));
-        sb.AppendLine($"    public {st.Name}({ps})  // establishes {spec.Init?.Name ?? "the initial state"}");
+        sb.AppendLine($"    public {st.Name}({ps})  // establishes {init?.Name ?? "the initial state"}");
         foreach (var (n, t) in initIn)
             sb.AppendLine($"        //   input  {Spec.Param(n)} ({n}) : {Unparse.Text(t)}");
         sb.AppendLine("    public Dictionary<string, object?> AbstractState()  // keys, Z types and C# values:");
         foreach (var (n, t) in st.Decls)
             sb.AppendLine($"        //   \"{n}\": {Unparse.Text(t)}  ({ClrType(t, spec)})");
-        foreach (var op in spec.Operations)
+        foreach (var op in ops)
         {
             var outs = op.Outputs;
             string ret = outs.Count > 0 ? "Dictionary<string, object?>" : "void";
@@ -132,26 +154,62 @@ public static class Generator
             foreach (var (n, t) in outs)
                 sb.AppendLine($"        //   output \"{Spec.StripDecoration(n)}\" ({n}) : {Unparse.Text(t)}  ({ClrType(t, spec)})");
         }
-        sb.Append('}');
-        return sb.ToString();
+        sb.AppendLine("}");
     }
 
     public static string PreconditionNotes(Spec spec)
     {
-        var inv = Ast.Conjuncts(spec.State!.Pred);
+        var targets = spec.Classes.Count > 0
+            ? spec.Classes.Values.Select(c => (State: c.State!, Ops: c.Operations)).ToList()
+            : [(spec.State!, spec.Operations)];
         var lines = new List<string>();
-        foreach (var op in spec.Operations)
+        foreach (var (state, ops) in targets)
         {
-            var after = spec.State.VarNames.Select(n => n + "'").Concat(op.Outputs.Select(o => o.Name)).ToHashSet();
-            var pre = Checker.ExplicitPre(op.Pred, after, inv);
-            lines.Add(pre.IsTrue
-                ? $"- {op.Name}: total, never throw PreconditionException"
-                : $"- {op.Name}: explicit precondition (throw PreconditionException when false) is: {Unparse.Text(pre)}");
+            var inv = Ast.Conjuncts(state.Pred);
+            foreach (var op in ops)
+            {
+                var after = state.VarNames.Select(n => n + "'").Concat(op.Outputs.Select(o => o.Name)).ToHashSet();
+                var pre = Checker.ExplicitPre(op.Pred, after, inv);
+                string label = targets.Count > 1 ? $"{state.Name}.{op.Name}" : op.Name;
+                lines.Add(pre.IsTrue
+                    ? $"- {label}: total, never throw PreconditionException"
+                    : $"- {label}: explicit precondition (throw PreconditionException when false) is: {Unparse.Text(pre)}");
+            }
         }
+        if (targets.Count > 1) lines.Add("('pre a.Op' is the precondition of operation Op of the object a.)");
         return string.Join("\n", lines);
     }
 
-    public static string FirstPrompt(Spec spec, string specText) => $"""
+    public const string ObjectZRules = """
+        Object-Z rules (the specification is written in Object-Z; see the classes):
+        - Write one C# class per spec class, with the names and inheritance in the interface.
+          A subclass need not repeat inherited methods; make them virtual and override them
+          where the subclass's operation differs. The harness checks each class on its own,
+          then the system class {0}.
+        - Inherited operations: a class that redefines an inherited operation (op Withdraw in
+          both Account and Savings) must satisfy BOTH predicates, the parent's and its own,
+          because Object-Z conjoins them.
+        - a.Op in an operation means calling Op on the object a. When an operation applies
+          several operations (from?.Withdraw and to?.Deposit, or and a : accts @ a.Deposit,
+          which applies Deposit to every object in accts), check every precondition first
+          and throw PreconditionException before changing anything if one fails.
+        - Objects the operation does not apply an operation to must not change, and an
+          operation that throws PreconditionException must leave every object unchanged.
+        - own C: the object is held by this object and by nothing else; never put it in two
+          owners. poly C: an object of class C or of any class that inherits from C.
+        - A || B: A and B happen together, and an output x! of one is the input x? of the
+          other (not an input or output of the combined operation). A ||! B: the same, but x!
+          stays an output. A ;; B: A, then B from the state A left, with A's output x! as B's
+          input x?. A [] B: whichever of A or B is enabled.
+        - Operations that are not visible are not called by the harness; write them as
+          private helpers if you need them.
+        - Inputs whose names are C# keywords are escaped with @, as in the interface.
+        - Inputs of class type are objects the harness made with the class's constructor, or
+          objects already in the state. Use reference equality for objects (do not override
+          Equals or GetHashCode).
+        """;
+
+    public static string FirstPrompt(Spec spec, string specText) => spec.Classes.Count > 0 ? ObjectZPrompt(spec, specText) : $"""
         Implement this Z specification in C#.
 
         <specification>
@@ -170,6 +228,32 @@ public static class Generator
         Preconditions, as the harness computes them from the schemas (conjuncts that mention
         no after-state or output). The invariant of {spec.State.Name} is included and always
         holds before a call:
+        {PreconditionNotes(spec)}
+
+        Write the complete file.
+        """;
+
+    public static string ObjectZPrompt(Spec spec, string specText) => $"""
+        Implement this Object-Z specification in C#.
+
+        <specification>
+        {specText.Trim()}
+        </specification>
+
+        The harness expects exactly this interface (classes {string.Join(", ", spec.Classes.Keys)};
+        the system class is {spec.System}):
+
+        <interface>
+        {InterfaceText(spec)}
+        </interface>
+
+        {Representation}
+
+        {string.Format(ObjectZRules, spec.System)}
+
+        Preconditions, as the harness computes them from the schemas (conjuncts that mention
+        no after-state or output). Each class's invariant is included and always holds before
+        a call:
         {PreconditionNotes(spec)}
 
         Write the complete file.
@@ -266,15 +350,18 @@ public static class Generator
     /// <summary>Generate into outDir: the spec copy, &lt;State&gt;.cs and a .csproj. A
     /// '%% driver:' annotation in the spec also asks for a Main().</summary>
     public static Report Generate(string specPath, string outDir, ILlmBackend backend, int maxRounds = 4,
-                                  int runs = 40, int steps = 25, int seed = 0, Action<string>? log = null)
+                                  int runs = 40, int steps = 25, int seed = 0, Action<string>? log = null,
+                                  string? dialect = null)
     {
         log ??= Console.Error.WriteLine;
         string specText = File.ReadAllText(specPath);
-        var spec = Spec.Load(specText);
+        dialect = Spec.DialectFor(specPath, dialect);
+        var spec = Spec.Load(specText, dialect);
         if (spec.State == null) throw new ZSyntaxException("no state schema found (no operation uses Delta or Xi)");
         Directory.CreateDirectory(outDir);
         string dirName = Path.GetFileName(Path.GetFullPath(outDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        string specCopy = Path.Combine(outDir, Path.GetFileNameWithoutExtension(specPath) + ".z");
+        // the copy keeps the dialect: .oz for Object-Z, .z otherwise
+        string specCopy = Path.Combine(outDir, Path.GetFileNameWithoutExtension(specPath) + (dialect == "objectz" ? ".oz" : ".z"));
         if (!string.Equals(Path.GetFullPath(specCopy), Path.GetFullPath(specPath), StringComparison.OrdinalIgnoreCase))
             File.WriteAllText(specCopy, specText);
         string codePath = Path.Combine(outDir, spec.State.Name + ".cs");
@@ -315,7 +402,7 @@ public static class Generator
             }
             if (report.Ok)
             {
-                log($"  PASS ({report.Stats?.StepsChecked ?? 0} steps checked)");
+                log($"  PASS ({report.Stats?.StepsChecked ?? report.ClassStats?.Values.Sum(s => s.StepsChecked) ?? 0} steps checked)");
                 break;
             }
             foreach (var f in report.Failures.Take(3))

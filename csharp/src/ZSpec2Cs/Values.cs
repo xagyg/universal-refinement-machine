@@ -6,6 +6,8 @@
 //   sets/relations   ZSet (relations and functions are sets of pairs)
 //   sequences        ZSeq (Z sequences are functions 1..n -> T)
 //   tuples/pairs     ZTuple
+//   objects          ObjRef (Object-Z): an opaque reference; the checker's heap maps it
+//                    to the object's abstract state
 // Type constructors (P T, A -+> B, seq T, N, given sets...) evaluate to lazy ZType
 // objects that support membership and, when finite, enumeration.
 using System.Collections;
@@ -85,6 +87,22 @@ public sealed class ZTuple : IEquatable<ZTuple>
     public override string ToString() => Z.Show(this);
 }
 
+/// <summary>A reference to an object of an Object-Z class. Equality is identity (N).</summary>
+public sealed class ObjRef(string cls, int n, object? obj) : IEquatable<ObjRef>
+{
+    public string Cls { get; } = cls;
+    public int N { get; } = n;
+    /// <summary>The implementation's object.</summary>
+    public object? Obj { get; } = obj;
+    public bool Equals(ObjRef? o) => o != null && o.N == N;
+    public override bool Equals(object? obj) => obj is ObjRef r && Equals(r);
+    public override int GetHashCode() => N;
+    public override string ToString() => $"{Cls}#{N}";
+}
+
+/// <summary>Object state per object: ObjRef -> {variable: value}.</summary>
+public sealed class Heap : Dictionary<ObjRef, Dictionary<string, object>>;
+
 // -- lazy types ---------------------------------------------------------------------------
 
 public abstract class ZType
@@ -118,6 +136,28 @@ public sealed class BoolType : FiniteType
     public static readonly BoolType Instance = new();
     BoolType() : base("BOOL", [false, true]) { }
     public override bool Contains(object v) => v is bool;
+}
+
+/// <summary>An Object-Z class used as a type: references to its objects (exactly that
+/// class, or with poly, the class or any class that inherits from it). It enumerates the
+/// objects of the heap in scope.</summary>
+public sealed class ClassType : ZType
+{
+    public Spec Spec { get; }
+    public string Cls { get; }
+    public Heap? Heap { get; }
+    public bool Poly { get; }
+    public ClassType(Spec spec, string cls, Heap? heap, bool poly = false)
+    {
+        Spec = spec; Cls = cls; Heap = heap; Poly = poly;
+        Name = (poly ? "poly " : "") + cls;
+    }
+    public HashSet<string> Classes() =>
+        Poly ? Spec.Classes.Keys.Where(c => Spec.Ancestors(c).Contains(Cls)).ToHashSet() : [Cls];
+    public override bool Contains(object v) => v is ObjRef r && Classes().Contains(r.Cls);
+    public override List<object> Enumerate() =>
+        Heap == null ? throw new UnevaluableException($"no objects of {Cls} in scope")
+                     : Heap.Keys.Where(Contains).OrderBy(r => r.N).Cast<object>().ToList();
 }
 
 public sealed class PowerType : ZType
