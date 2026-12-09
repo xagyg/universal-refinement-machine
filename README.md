@@ -1,6 +1,6 @@
 # Universal Refinement Machine
 
-Write a Z specification in plain ASCII; get a program that implements it, checked
+Write a Z or Object-Z specification in plain ASCII; get a program that implements it, checked
 against the spec on every step. The same spec language drives two implementations:
 
 | | language it writes | folder | command |
