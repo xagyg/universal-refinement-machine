@@ -71,6 +71,23 @@ public class CheckerTests
     }
 
     [Fact]
+    public void FailureShowsExpectedValue()
+    {
+        // for a false 'x! = e' the report says what e evaluated to and what x! was
+        var rep = Checker.CheckFile(Paths.Example("bounded_queue.z"), Paths.Impl("queue_lifo.cs"), runs: 30, steps: 20);
+        var line = Assert.Single(rep.Failures[0].Failed!, l => l.StartsWith("expected x! = "));
+        Assert.Contains(", but it is ", line);
+        Assert.DoesNotContain("\"", line);   // Z notation: no quotes
+    }
+
+    [Fact]
+    public void ExpectedValueInZNotation()
+    {
+        Assert.Equal("<ZERO, DOLLARS>", Checker.ZShow(new ZSeq(new object[] { "ZERO", "DOLLARS" })));
+        Assert.Equal("TRUE", Checker.ZShow(true));
+    }
+
+    [Fact]
     public void ReportRoundTripsThroughJson()
     {
         var rep = Checker.CheckFile(Paths.Example("bounded_queue.z"), Paths.Impl("queue_lifo.cs"));

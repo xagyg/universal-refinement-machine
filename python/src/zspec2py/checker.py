@@ -124,11 +124,48 @@ def failing_conjuncts(pred, env, limit=6):
         try:
             if not holds(c, env):
                 bad.append(unparse(c))
+                hint = expected_value(c, env)
+                if hint:
+                    bad.append(hint)
         except (Unevaluable, Undefined) as e:
             bad.append(f"{unparse(c)}  (could not evaluate: {e})")
         if len(bad) >= limit:
             break
     return bad
+
+
+def expected_value(c, env):
+    """For a false conjunct 'x! = e' or "x' = e" (either way round), say what the spec
+    expected x to be and what it actually was, so a long expression need not be worked
+    out by hand. None when the conjunct has another shape or e can't be evaluated."""
+    if c[0] != "rel" or c[1] != "=":
+        return None
+    for name, expr in ((c[2], c[3]), (c[3], c[2])):
+        if name[0] == "name" and name[1].endswith(("!", "'")) and expr[0] != "name":
+            try:
+                want, got = evaluate(expr, env), evaluate(name, env)
+            except (Unevaluable, Undefined):
+                return None
+            return f"expected {name[1]} = {zshow(want)}, but it is {zshow(got)}"
+    return None
+
+
+def zshow(v) -> str:
+    """A value in Z notation, as the spec would write it: <ZERO, CENTS>, {a, b}, a |-> b,
+    TRUE; free-type constants and given-set elements are not quoted."""
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, Seq):
+        return "<" + ", ".join(zshow(x) for x in v) + ">"
+    if isinstance(v, frozenset):
+        return "{" + ", ".join(sorted(zshow(x) for x in v)) + "}"
+    if isinstance(v, tuple):
+        if len(v) == 2:
+            return f"{zshow(v[0])} |-> {zshow(v[1])}"
+        return "(" + ", ".join(zshow(x) for x in v) + ")"
+    if isinstance(v, ZType):
+        return v.name
+    return str(v)
 
 
 def given_set_hint(v, ty, spec):

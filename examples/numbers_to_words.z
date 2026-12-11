@@ -59,12 +59,13 @@ scaled == {n : 0 .. 999; w : {THOUSAND, MILLION, BILLION, TRILLION} @
 +--
 
 -- In Convert the dollars are amount? div 100 and the cents amount? mod 100.
--- The dollars split into groups of three digits; with c = 100 cents per dollar:
---   trillions  amount? div (c * 10^12)            = amount? div 100000000000000
---   billions   (amount? div (c * 10^9)) mod 1000  = (amount? div 100000000000) mod 1000
---   millions   (amount? div (c * 10^6)) mod 1000  = (amount? div 100000000) mod 1000
---   thousands  (amount? div (c * 10^3)) mod 1000  = (amount? div 100000) mod 1000
---   units      (amount? div c) mod 1000           = (amount? div 100) mod 1000
+-- The dollars split into groups of three digits, each found from the dollars:
+--   trillions  (amount? div 100) div 1000000000000
+--   billions   ((amount? div 100) div 1000000000) mod 1000
+--   millions   ((amount? div 100) div 1000000) mod 1000
+--   thousands  ((amount? div 100) div 1000) mod 1000
+--   units      (amount? div 100) mod 1000
+-- When there are no dollars at all the dollar part is the single word ZERO.
 
 -- Convert an amount in cents to the words printed on the cheque.
 +-- Convert ---
@@ -75,10 +76,10 @@ scaled == {n : 0 .. 999; w : {THOUSAND, MILLION, BILLION, TRILLION} @
 | amount? <= maxAmount
 | words! = (
 |   (if amount? div 100 = 0 then <ZERO>
-|    else scaled(amount? div 100000000000000, TRILLION) ^
-|         scaled((amount? div 100000000000) mod 1000, BILLION) ^
-|         scaled((amount? div 100000000) mod 1000, MILLION) ^
-|         scaled((amount? div 100000) mod 1000, THOUSAND) ^
+|    else scaled((amount? div 100) div 1000000000000, TRILLION) ^
+|         scaled(((amount? div 100) div 1000000000) mod 1000, BILLION) ^
+|         scaled(((amount? div 100) div 1000000) mod 1000, MILLION) ^
+|         scaled(((amount? div 100) div 1000) mod 1000, THOUSAND) ^
 |         (if amount? div 100 >= 1000 and (amount? div 100) mod 1000 /= 0
 |             and (amount? div 100) mod 1000 < 100
 |          then <AND> ^ below100((amount? div 100) mod 1000)

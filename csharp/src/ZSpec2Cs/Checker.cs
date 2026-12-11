@@ -243,7 +243,11 @@ public sealed class Checker
         {
             try
             {
-                if (!Evaluator.Holds(c, env)) bad.Add(Unparse.Text(c));
+                if (!Evaluator.Holds(c, env))
+                {
+                    bad.Add(Unparse.Text(c));
+                    if (ExpectedValue(c, env) is string hint) bad.Add(hint);
+                }
             }
             catch (Exception e) when (e is UnevaluableException or UndefinedException)
             {
@@ -253,6 +257,41 @@ public sealed class Checker
         }
         return bad;
     }
+
+    /// <summary>For a false conjunct <c>x! = e</c> or <c>x' = e</c> (either way round), say what
+    /// the spec expected x to be and what it actually was, so a long expression need not be
+    /// worked out by hand. Null when the conjunct has another shape or e can't be evaluated.</summary>
+    static string? ExpectedValue(Node c, Env env)
+    {
+        if (c.Kind != "rel" || c.S != "=") return null;
+        foreach (var (name, expr) in new[] { (c[0]!, c[1]!), (c[1]!, c[0]!) })
+        {
+            if (name.Kind == "name" && (name.S!.EndsWith('!') || name.S!.EndsWith('\'')) && expr.Kind != "name")
+            {
+                try
+                {
+                    var want = Evaluator.Eval(expr, env);
+                    var got = Evaluator.Eval(name, env);
+                    return $"expected {name.S} = {ZShow(want)}, but it is {ZShow(got)}";
+                }
+                catch (Exception e) when (e is UnevaluableException or UndefinedException) { return null; }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>A value in Z notation, as the spec would write it: &lt;ZERO, CENTS&gt;, {a, b},
+    /// a |-&gt; b, TRUE; free-type constants and given-set elements are not quoted.</summary>
+    public static string ZShow(object? v) => v switch
+    {
+        bool b => b ? "TRUE" : "FALSE",
+        ZSeq s => "<" + string.Join(", ", s.Select(ZShow)) + ">",
+        ZSet s => "{" + string.Join(", ", s.Select(ZShow).Order(StringComparer.Ordinal)) + "}",
+        ZTuple { Count: 2 } t => $"{ZShow(t[0])} |-> {ZShow(t[1])}",
+        ZTuple t => "(" + string.Join(", ", t.Items.Select(ZShow)) + ")",
+        string s => s,
+        _ => Z.Show(v),
+    };
 
     string? GivenSetHint(Node ty)
     {
