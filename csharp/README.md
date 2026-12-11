@@ -88,7 +88,10 @@ brace style).
 
 ## Install and run
 
-You need the .NET 8 SDK or later. From the csharp folder:
+You need the .NET 8 SDK or later. The quickest way is the `urm` launcher at the top
+of the repository, which runs zspec2cs from any folder: `urm csharp parse
+examples\guess_game.z` (see the [top-level README](../README.md#quick-start)). The
+commands below run zspec2cs directly instead, from the csharp folder:
 
 ```powershell
 dotnet build
