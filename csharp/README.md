@@ -88,7 +88,7 @@ brace style).
 
 ## Install and run
 
-You need the .NET 8 SDK or later. From the repository root:
+You need the .NET 8 SDK or later. From the csharp folder:
 
 ```powershell
 dotnet build

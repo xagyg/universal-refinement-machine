@@ -84,6 +84,8 @@ operations) and `guess.z` (the game without a driver).
 
 ## Install and run
 
+From the python folder:
+
 ```bash
 pip install -e .[test]          # needs Python 3.10+; no dependencies for Ollama
 pip install -e .[claude]        # only if you use the Claude backend
