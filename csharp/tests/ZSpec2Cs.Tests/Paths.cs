@@ -2,7 +2,7 @@ namespace ZSpec2Cs.Tests;
 
 static class Paths
 {
-    /// <summary>The repository root (the folder with zspec2cs.sln).</summary>
+    /// <summary>The csharp folder (the one with zspec2cs.sln).</summary>
     public static readonly string Root = FindRoot();
     public static string Example(string name) => Path.Combine(Root, "..", "examples", name);
     public static string Impl(string name) => Path.Combine(Root, "tests", "impls", name);
