@@ -38,6 +38,31 @@ public class GeneratorTests
         var second = backend.Requests[1];
         Assert.Equal("user", second[^1].Role);
         Assert.Contains("head items", second[^1].Content);
+        Assert.DoesNotContain("identical", second[^1].Content);
+    }
+
+    [Fact]
+    public void IdenticalCodeIsCalledOut()
+    {
+        string bad = Impl("queue_lifo.cs");
+        var backend = new FakeBackend([bad, bad, Impl("queue_good.cs")]);
+        var logs = new List<string>();
+        var rep = Generator.Generate(Paths.Example("bounded_queue.z"), Path.Combine(Paths.TempDir(), "q"), backend, log: logs.Add);
+        Assert.True(rep.Ok, rep.Summary());
+        Assert.Equal(3, rep.Rounds);
+        string third = backend.Requests[2][^1].Content;
+        Assert.StartsWith("Your last reply is identical", third);
+        Assert.Contains("expected", third);
+        Assert.Contains(logs, m => m.Contains("identical to the previous round"));
+    }
+
+    [Fact]
+    public void OllamaTemperatureRisesEachRound()
+    {
+        var b = new OllamaBackend();
+        Assert.Equal([0.2, 0.4, 0.6, 0.8, 0.8], Enumerable.Range(1, 5).Select(r => b.SetRound(r)!.Value));
+        var hot = new OllamaBackend(temperature: 0.9);
+        Assert.Equal(0.9, hot.SetRound(3));
     }
 
     [Fact]
@@ -82,7 +107,7 @@ public class GeneratorTests
         });
         try
         {
-            var backend = new OllamaBackend("qwen3-coder", $"127.0.0.1:{port}");
+            var backend = new OllamaBackend("qwen3-coder", $"127.0.0.1:{port}", temperature: 0.3);
             var rep = Generator.Generate(Paths.Example("bounded_queue.z"), Path.Combine(Paths.TempDir(), "queue"), backend, log: _ => { });
             Assert.True(rep.Ok, rep.Summary());
             Assert.Equal(2, rep.Rounds);
@@ -94,6 +119,9 @@ public class GeneratorTests
         Assert.False(b["stream"]!.GetValue<bool>());
         Assert.Equal(["system", "user", "assistant", "user"], b["messages"]!.AsArray().Select(m => m!["role"]!.GetValue<string>()));
         Assert.Equal(32768, b["options"]!["num_ctx"]!.GetValue<int>());
+        // the repair round runs hotter than the first
+        Assert.Equal(0.3, seen[0].Body["options"]!["temperature"]!.GetValue<double>());
+        Assert.Equal(0.5, b["options"]!["temperature"]!.GetValue<double>());
     }
 
     [Fact]

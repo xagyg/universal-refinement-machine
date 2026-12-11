@@ -14,6 +14,9 @@ public interface ILlmBackend
 {
     string Model { get; }
     (string Text, object? Raw) Complete(List<ChatMessage> messages, Action<string> log);
+    /// <summary>Called before each round; returns the temperature it will use, or null when
+    /// the backend does not set one.</summary>
+    double? SetRound(int round) => null;
 }
 
 public static class Generator
@@ -286,6 +289,20 @@ public static class Generator
         return ms.Count > 0 ? ms[^1].Groups[1].Value : null;
     }
 
+    /// <summary>Prefix for the repair prompt when the model sent back the code it sent last time.</summary>
+    public static string UnchangedNote(Report report)
+    {
+        var lines = new List<string>();
+        foreach (var f in report.Failures.Take(3))
+        {
+            var expected = (f.Failed ?? []).Where(l => l.Contains("expected")).ToList();
+            lines.AddRange(expected.Count > 0 ? expected : [f.Message]);
+        }
+        string shown = string.Join("\n", lines.Where(l => !string.IsNullOrEmpty(l)).Take(3).Select(l => "  " + l));
+        return "Your last reply is identical to the code before it, so it fails in exactly the same way. " +
+               "Do not resend it: change the code so that this is fixed:\n" + shown + "\n\n";
+    }
+
     public static string RepairPrompt(Report report) => $"""
         The conformance harness rejected the code. Failures (states are shown in Z
         notation: {"{a, b}"} sets, a |-> b maplets, <a, b> sequences; 'failed' lists the schema
@@ -375,7 +392,9 @@ public static class Generator
         string? lastCode = null;
         for (rnd = 1; rnd <= maxRounds; rnd++)
         {
-            log($"round {rnd}: asking {backend.Model} for an implementation");
+            double? temp = backend.SetRound(rnd);
+            string tempNote = temp is { } t ? $" (temperature {t.ToString(System.Globalization.CultureInfo.InvariantCulture)})" : "";
+            log($"round {rnd}: asking {backend.Model} for an implementation{tempNote}");
             var (text, raw) = backend.Complete(messages, log);
             string? code = ExtractCode(text);
             messages.Add(new ChatMessage("assistant", text, raw));
@@ -385,7 +404,9 @@ public static class Generator
                 messages.Add(new ChatMessage("user", "Reply with the complete file in one ```csharp block."));
                 continue;
             }
+            bool unchanged = lastCode != null && code.Trim() == lastCode.Trim();
             lastCode = code;
+            if (unchanged) log("  the code is identical to the previous round's");
             File.WriteAllText(codePath, code);
             File.WriteAllText(Path.Combine(outDir, dirName + ".csproj"), ProjectFile(wantMain));
             log($"  wrote {codePath}; running the conformance harness");
@@ -410,7 +431,7 @@ public static class Generator
                 log($"  FAIL [{f.Kind}] {f.Message}");
                 foreach (var line in (f.Failed ?? []).Take(3)) log($"       {line}");
             }
-            messages.Add(new ChatMessage("user", RepairPrompt(report)));
+            messages.Add(new ChatMessage("user", (unchanged ? UnchangedNote(report) : "") + RepairPrompt(report)));
         }
         if (lastCode != null)
             File.WriteAllText(Path.Combine(outDir, dirName + ".csproj"), ProjectFile(wantMain && HasMain(lastCode)));

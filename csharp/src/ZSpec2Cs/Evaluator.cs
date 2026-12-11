@@ -12,6 +12,9 @@ public sealed class Env
     public const string HeapBefore = "@heap", HeapAfter = "@heap'";
     /// <summary>Object-Z: objects whose promoted operation held (shared by child envs).</summary>
     public HashSet<ObjRef>? Touched { get; set; }
+    /// <summary>Abbreviations (x == e), evaluated once and shared by every Env of one check:
+    /// they depend only on the spec, its constants and the given sets.</summary>
+    public Dictionary<string, object>? Defs { get; init; }
 
     public Env(Spec spec, IDictionary<string, object> bindings, Dictionary<string, List<object>> universe)
     {
@@ -23,7 +26,7 @@ public sealed class Env
         var b = new Dictionary<string, object>(Bindings);
         foreach (var (k, v) in extra) b[k] = v;
         bool newHeap = extra.ContainsKey(HeapBefore) || extra.ContainsKey(HeapAfter);
-        return new Env(Spec, b, Universe) { cache = newHeap ? [] : cache, Touched = Touched };
+        return new Env(Spec, b, Universe) { cache = newHeap ? [] : cache, Touched = Touched, Defs = Defs };
     }
 
     public object Lookup(string name)
@@ -37,7 +40,15 @@ public sealed class Env
         else if (Universe.TryGetValue(name, out var atoms)) v = new FiniteType(name, atoms);
         else if (Spec.FreeTypes.TryGetValue(name, out var consts)) v = new ZSet(consts);
         else if (Spec.FreeConstant(name) != null) v = name;
-        else if (Spec.Defines.TryGetValue(name, out var def)) v = Evaluator.Eval(def, this);
+        else if (Spec.Defines.TryGetValue(name, out var def))
+        {
+            bool shared = Defs != null && !Bindings.ContainsKey(HeapBefore);
+            if (!(shared && Defs!.TryGetValue(name, out v)))
+            {
+                v = Evaluator.Eval(def, this);
+                if (shared) Defs![name] = v;
+            }
+        }
         else if (Spec.Classes.ContainsKey(name)) v = new ClassType(Spec, name, Bindings.GetValueOrDefault(HeapBefore) as Heap);
         else throw new UndefinedException($"unknown name '{name}'");
         cache[name] = v;
@@ -47,6 +58,9 @@ public sealed class Env
 
 public static class Evaluator
 {
+    /// <summary>The largest a .. b the evaluator will list; wide random inputs can make one huge.</summary>
+    public const long RangeLimit = 1_000_000;
+
     /// <summary>Evaluate a predicate. Undefined sub-expressions make the atomic predicate false.</summary>
     public static bool Holds(Node pred, Env env)
     {
@@ -201,6 +215,7 @@ public static class Evaluator
             case "..":
             {
                 if (a is not long lo || b is not long hi) throw new UndefinedException("range of non-numbers");
+                if (hi - lo > RangeLimit) throw new UnevaluableException($"range {lo} .. {hi} is too large to list");
                 var xs = new List<object>();
                 for (long i = lo; i <= hi; i++) xs.Add(i);
                 return new ZSet(xs);
@@ -339,6 +354,23 @@ public static class Evaluator
         return ok;
     }
 
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ZSet, Dictionary<object, List<object>>?> applyIndex = new();
+
+    /// <summary>dom -> values for a set of pairs, built once per set; null if not all pairs.</summary>
+    static Dictionary<object, List<object>>? ApplyIndex(ZSet s)
+    {
+        if (applyIndex.TryGetValue(s, out var index)) return index;
+        index = [];
+        foreach (var p in s)
+        {
+            if (p is not ZTuple { Count: 2 } t) { index = null; break; }
+            if (!index.TryGetValue(t[0], out var l)) index[t[0]] = l = [];
+            l.Add(t[1]);
+        }
+        applyIndex.AddOrUpdate(s, index);
+        return index;
+    }
+
     static object Apply(Node node, Env env)
     {
         Node f = node[0]!, arg = node[1]!;
@@ -350,6 +382,13 @@ public static class Evaluator
         {
             if (x is long i && i >= 1 && i <= s.Count) return s[(int)i - 1];
             throw new UndefinedException($"index {Z.Show(x)} out of range for {Z.Show(fv)}");
+        }
+        if (fv is ZSet fs && x is not (ZSeq or ZSet or ZType) && ApplyIndex(fs) is { } index)
+        {
+            // Z.Eq is plain Equals here, so look the argument up in a hashed index of the pairs
+            if (!index.TryGetValue(x, out var found) || found.Count != 1)
+                throw new UndefinedException($"{Z.Show(x)} is not in the domain of the function");
+            return found[0];
         }
         var matches = Z.AsRel(fv).Cast<ZTuple>().Where(p => Z.Eq(p[0], x)).Select(p => p[1]).ToList();
         if (matches.Count != 1) throw new UndefinedException($"{Z.Show(x)} is not in the domain of the function");

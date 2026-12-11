@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import random
 import sys
 import traceback
@@ -228,6 +229,34 @@ def show_heap_changes(before, after, skip=()):
     return out
 
 
+def spec_numbers(spec):
+    """The numbers written in the spec, each with one either side, and the top of the
+    log-scale range for random numbers (ten times the largest, at least 1000)."""
+    found, seen = set(), set()
+
+    def walk(x):
+        if isinstance(x, tuple):
+            if len(x) == 2 and x[0] == "num" and isinstance(x[1], int):
+                found.add(x[1])
+                return
+            for y in x:
+                walk(y)
+        elif isinstance(x, (list, set, frozenset)):
+            for y in x:
+                walk(y)
+        elif isinstance(x, dict):
+            for y in x.values():
+                walk(y)
+        elif hasattr(x, "__dict__") and id(x) not in seen:
+            seen.add(id(x))
+            walk(vars(x))
+
+    walk(spec)
+    boundaries = sorted({m for n in found for m in (n - 1, n, n + 1)})
+    top = max([abs(n) for n in found] + [100]) * 10
+    return boundaries, top
+
+
 class Checker:
     def __init__(self, spec: Spec, module, pool: int = 4, seed: int = 0):
         if spec.state is None:
@@ -235,6 +264,8 @@ class Checker:
         self.spec = spec
         self.mod = module
         self.rng = random.Random(seed)
+        self.boundaries, self.int_top = spec_numbers(spec)
+        self.defs = {}  # abbreviations, evaluated once (reset when CONSTANTS are read)
         self.universe = {g: [f"{g}_{i}" for i in range(1, pool + 1)] for g in spec.given}
         self.report = Report()
         self.oz = bool(getattr(spec, "classes", None))
@@ -252,7 +283,7 @@ class Checker:
 
     # environment
     def env(self, bindings):
-        return Env(self.spec, {**self.consts, **bindings}, self.universe)
+        return Env(self.spec, {**self.consts, **bindings}, self.universe, self.defs)
 
     def setup_constants(self):
         if not self.spec.constants:
@@ -263,6 +294,7 @@ class Checker:
                              + ", ".join(n for n, _ in self.spec.constants))
             return False
         self.consts = {k: from_py(v) for k, v in raw.items()}
+        self.defs = {}
         env = self.env({})
         for decls, pred in self.spec.axdefs:
             for n, t in decls:
@@ -441,6 +473,25 @@ class Checker:
         return self.registry.ref(obj)
 
     # random values
+    def gen_int(self, ty, depth):
+        """Mostly small numbers, where many bugs live; for an input itself (not a number
+        inside a set or sequence) also the spec's own constants and one either side of
+        them, and numbers spread on a log scale up to ten times the largest constant, so
+        that limits like 999999 and large magnitudes get tested too."""
+        r = self.rng
+        lo = -3 if ty.lo is None else ty.lo
+        roll = r.random() if depth == 0 else 0.0
+        if roll >= 0.5:
+            if roll < 0.75:
+                pool = [n for n in self.boundaries if n >= lo]
+                if pool:
+                    return r.choice(pool)
+            n = int(10 ** r.uniform(0, math.log10(self.int_top)))
+            if ty.lo is None and r.random() < 0.5:
+                n = -n
+            return max(lo, n)
+        return r.randint(lo, lo + 8)
+
     def gen(self, ty, depth=0):
         r = self.rng
         if isinstance(ty, ClassType):
@@ -460,8 +511,7 @@ class Checker:
                 raise Undefined("cannot choose from an empty set")
             return r.choice(sorted(ty, key=repr))
         if isinstance(ty, IntType):
-            lo = -3 if ty.lo is None else ty.lo
-            return r.randint(lo, lo + 8)
+            return self.gen_int(ty, depth)
         if isinstance(ty, PowerType):
             n = r.randint(1 if ty.nonempty else 0, 3)
             try:

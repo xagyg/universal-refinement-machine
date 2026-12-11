@@ -123,7 +123,13 @@ python -m zspec2py generate ..\examples\guess_game.z -o out\guess_game.py --back
 |---|---|---|
 | model | `claude-opus-5-5` | `qwen3-coder` (any pulled model via `--model`) |
 | server | Anthropic API | `--ollama-url`, else `$OLLAMA_HOST`, else `http://localhost:11434` |
-| tuning | `--effort low…max` (default `high`) | `--num-ctx` context tokens (default 32768) |
+| tuning | `--effort low…max` (default `high`) | `--num-ctx` context tokens (default 32768); `--temperature` (default 0.2) |
+
+The Ollama temperature starts at `--temperature` and rises by 0.2 on each repair round,
+up to 0.8 (a higher start is kept as is), so a model that keeps sending back the same
+code is pushed to try something different. With either backend, if a reply is
+identical to the previous round's code, the repair message says so and repeats the
+expected-versus-actual lines that still fail.
 
 Ollama's own default context is small, so zspec2py asks for 32K tokens; a long spec
 plus several repair rounds can need more (`--num-ctx 65536`), and it warns when the
@@ -204,7 +210,14 @@ The ASCII Z language is shared with the other implementation and described once,
 ## What the checker can and can't tell you
 
 * It is testing, not proof: it explores small states built from 4 atoms per given
-  set and small numbers. Use `--runs`, `--steps` and `--seed` to explore more.
+  set. Number inputs are half the time small (0 to 8 above the type's minimum), a
+  quarter of the time a number written in the spec or one either side of it (so a
+  limit like `amount? <= 99999999` gets tested at, just under and just over), and
+  a quarter of the time spread on a log scale up to ten times the spec's largest
+  number. Numbers inside sets and sequences stay small. Use `--runs`, `--steps` and
+  `--seed` to explore more.
+* A range `a .. b` of more than a million numbers is not listed; a conjunct that
+  needs one is skipped with a warning.
 * The precondition it enforces is the *explicit* one: the conjuncts that mention no
   after-state or output. That matches the usual Z style (`name? notin known`), but if
   your precondition is only implied by the post-state it will be missed.

@@ -47,6 +47,20 @@ def test_repair_loop(tmp_path):
     second = client.requests[1]["messages"]
     assert second[-1]["role"] == "user" and "head items" in second[-1]["content"]
     assert client.requests[0]["model"] == "claude-opus-5-5"
+    assert "identical" not in second[-1]["content"]
+
+
+def test_identical_code_is_called_out(tmp_path):
+    bad = (HERE / "impls" / "queue_lifo.py").read_text()
+    good = (HERE / "impls" / "queue_good.py").read_text()
+    client = FakeClient([bad, bad, good])
+    logs = []
+    rep = generate(EX / "bounded_queue.z", tmp_path / "queue.py", client=client,
+                   log=logs.append)
+    assert rep["ok"] and rep["rounds"] == 3
+    third = client.requests[2]["messages"][-1]["content"]
+    assert third.startswith("Your last reply is identical") and "expected" in third
+    assert any("identical to the previous round" in m for m in logs)
 
 
 def test_ollama_backend(tmp_path):
@@ -80,7 +94,8 @@ def test_ollama_backend(tmp_path):
     srv = HTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        backend = OllamaBackend("qwen3-coder", f"127.0.0.1:{srv.server_port}")
+        backend = OllamaBackend("qwen3-coder", f"127.0.0.1:{srv.server_port}",
+                                temperature=0.3)
         rep = generate(EX / "bounded_queue.z", tmp_path / "queue.py", backend=backend,
                        log=lambda m: None)
     finally:
@@ -91,6 +106,9 @@ def test_ollama_backend(tmp_path):
     roles = [m["role"] for m in body["messages"]]
     assert roles == ["system", "user", "assistant", "user"]
     assert body["options"]["num_ctx"] == 32768
+    # the repair round runs hotter than the first
+    assert seen[0][1]["options"]["temperature"] == 0.3
+    assert body["options"]["temperature"] == 0.5
 
 
 def test_driver_annotation_and_main_required(tmp_path):

@@ -15,7 +15,12 @@ ZType objects that support membership and, when finite, enumeration.
 from __future__ import annotations
 
 import itertools
+import weakref
 from dataclasses import dataclass, field
+
+
+# the largest a .. b the evaluator will list; wide random inputs can make one huge
+RANGE_LIMIT = 1_000_000
 
 
 class Unevaluable(Exception):
@@ -357,16 +362,19 @@ def member(v, s) -> bool:
 # -- evaluation ----------------------------------------------------------------
 
 class Env:
-    def __init__(self, spec, bindings, universe):
+    def __init__(self, spec, bindings, universe, defs=None):
         self.spec = spec
         self.b = dict(bindings)
         self.universe = universe  # given set name -> list of atoms
         self.cache = {}
+        # abbreviations (x == e) evaluated once and shared by every Env of one check:
+        # they depend only on the spec, its constants and the given sets
+        self.defs = defs
 
     touched = None  # Object-Z: set of ObjRefs whose promoted operation held
 
     def child(self, extra):
-        e = Env(self.spec, {**self.b, **extra}, self.universe)
+        e = Env(self.spec, {**self.b, **extra}, self.universe, self.defs)
         e.cache = self.cache if not any(k in (HEAP, HEAP2) for k in extra) else {}
         e.touched = self.touched
         return e
@@ -391,7 +399,13 @@ class Env:
         elif spec.free_constant(name):
             v = name
         elif name in spec.defines:
-            v = evaluate(spec.defines[name], self)
+            shared = self.defs is not None and HEAP not in self.b
+            if shared and name in self.defs:
+                v = self.defs[name]
+            else:
+                v = evaluate(spec.defines[name], self)
+                if shared:
+                    self.defs[name] = v
         elif name in getattr(spec, "classes", {}):
             v = ClassType(spec, name, self.b.get(HEAP))
         else:
@@ -533,6 +547,8 @@ def _bin(node, env):
         return {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
                 "div": lambda: a // b, "mod": lambda: a % b}[op]()
     if op == "..":
+        if b - a > RANGE_LIMIT:
+            raise Unevaluable(f"range {a} .. {b} is too large to list")
         return frozenset(range(a, b + 1))
     if op == "union":
         return as_set(a) | as_set(b)
@@ -636,10 +652,41 @@ def _apply(node, env):
         if isinstance(x, int) and 1 <= x <= len(fv):
             return fv[x - 1]
         raise Undefined(f"index {show(x)} out of range for {show(fv)}")
+    if isinstance(fv, frozenset) and not isinstance(x, (Seq, frozenset, ZType)):
+        # zeq is plain == here, so look the argument up in a hashed index of the pairs
+        index = _apply_index(fv)
+        if index is not None:
+            matches = index.get(x, ())
+            if len(matches) != 1:
+                raise Undefined(f"{show(x)} is not in the domain of the function")
+            return matches[0]
     matches = [p[1] for p in as_rel(fv) if zeq(p[0], x)]
     if len(matches) != 1:
         raise Undefined(f"{show(x)} is not in the domain of the function")
     return matches[0]
+
+
+_APPLY_INDEX = weakref.WeakKeyDictionary()
+
+
+def _apply_index(fv):
+    """dom -> [values] for a set of pairs, built once per set; None if not all pairs."""
+    try:
+        return _APPLY_INDEX[fv]
+    except KeyError:
+        pass
+    index = {}
+    for p in fv:
+        if not (isinstance(p, tuple) and len(p) == 2) or isinstance(p, Seq):
+            index = None
+            break
+        try:
+            index.setdefault(p[0], []).append(p[1])
+        except TypeError:
+            index = None
+            break
+    _APPLY_INDEX[fv] = index
+    return index
 
 
 def _image(node, env):

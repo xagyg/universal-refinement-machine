@@ -359,7 +359,9 @@ def test_shapes(impl, ok, kind, op):
     rep = check_file(EX / "shapes.oz", HERE / "impls" / impl, runs=30, steps=20)
     assert rep.ok == ok, rep.summary()
     if kind:
-        assert (rep.failures[0]["kind"], rep.failures[0]["operation"]) == (kind, op), \
+        # the failure may not be the first one reported: which bug the random
+        # sequence trips over first depends on the inputs drawn
+        assert (kind, op) in [(f["kind"], f["operation"]) for f in rep.failures], \
             rep.summary()
 
 
