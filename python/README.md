@@ -84,7 +84,10 @@ operations) and `guess.z` (the game without a driver).
 
 ## Install and run
 
-From the python folder:
+The quickest way is the `urm` launcher at the top of the repository, which runs
+zspec2py from any folder without installing anything: `urm python parse
+examples\guess_game.z` (see the [top-level README](../README.md#quick-start)). The
+commands below run zspec2py directly instead, from the python folder:
 
 ```bash
 pip install -e .[test]          # needs Python 3.10+; no dependencies for Ollama

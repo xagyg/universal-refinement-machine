@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# urm: run the Universal Refinement Machine from any folder.
+#
+#   urm [python|csharp] <command> [args...]
+#
+# python (the default) runs zspec2py, csharp runs zspec2cs. The language may also be
+# written py, cs, c#, or with a leading - or -- (-python, --csharp). Everything after it
+# is passed through unchanged, and file paths resolve from the folder you run it in.
+
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+usage() {
+    cat <<'USAGE'
+usage: urm [python|csharp] <command> [args...]
+
+  python   run zspec2py (the default when no language is given)
+  csharp   run zspec2cs
+
+examples:
+  urm parse examples/guess_game.z
+  urm csharp check examples/guess_game.z impl.cs
+
+urm python --help or urm csharp --help lists each tool's commands.
+USAGE
+}
+
+if [ $# -eq 0 ]; then usage; exit 0; fi
+case "$1" in
+    help|-h|--help) usage; exit 0 ;;
+esac
+
+lang=python
+case "$1" in
+    python|py|-python|-py|--python|--py) lang=python; shift ;;
+    csharp|cs|'c#'|-csharp|-cs|'-c#'|--csharp|--cs|'--c#') lang=csharp; shift ;;
+esac
+
+# Under Git Bash or Cygwin on Windows, hand native tools Windows paths.
+native() {
+    if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+sep=':'
+command -v cygpath >/dev/null 2>&1 && sep=';'
+
+if [ "$lang" = python ]; then
+    py=""
+    for c in python3 python; do
+        if command -v "$c" >/dev/null 2>&1; then py="$c"; break; fi
+    done
+    if [ -z "$py" ]; then echo "urm: Python was not found on PATH." >&2; exit 1; fi
+    # Use the source in python/src directly, so no pip install is needed.
+    src="$(native "$root/python/src")"
+    PYTHONPATH="$src${PYTHONPATH:+$sep$PYTHONPATH}" exec "$py" -m zspec2py "$@"
+else
+    if ! command -v dotnet >/dev/null 2>&1; then echo "urm: dotnet was not found on PATH." >&2; exit 1; fi
+    exec dotnet run --project "$(native "$root/csharp/src/ZSpec2Cs")" -- "$@"
+fi

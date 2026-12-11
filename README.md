@@ -5,8 +5,8 @@ against the spec on every step. The same spec language drives two implementation
 
 | | language it writes | folder | command |
 |---|---|---|---|
-| **zspec2py** | Python | [python/](python/README.md) | `zspec2py` / `python -m zspec2py` |
-| **zspec2cs** | C# | [csharp/](csharp/README.md) | `dotnet run --project csharp\src\ZSpec2Cs --` |
+| **zspec2py** | Python | [python/](python/README.md) | `urm python ...` |
+| **zspec2cs** | C# | [csharp/](csharp/README.md) | `urm csharp ...` |
 
 Both work the same way: parse the spec, have an LLM (Claude or a local Ollama model)
 write the code, drive it with random operation sequences while evaluating the spec's
@@ -15,6 +15,7 @@ own predicates, and send any counterexample back to the model until the code pas
 ## Layout
 
 ```
+urm, urm.ps1, urm.cmd   the launcher: run either implementation from any folder
 examples/     the shared .z (Z) and .oz (Object-Z) specs both implementations are tested against
 docs/         language.md: the ASCII Z dialect; object-z.md: Object-Z classes
 python/       zspec2py (src/, tests/, pyproject.toml)
@@ -23,17 +24,42 @@ csharp/       zspec2cs (src/, tests/, zspec2cs.sln)
 
 ## Quick start
 
-```powershell
-# Python
-cd python
-pip install -e .[test]
-python -m zspec2py parse ..\examples\guess_game.z
-python -m pytest
+The `urm` launcher at the top of the repository runs either implementation, and you
+can run it from any folder:
 
-# C#
-cd ..\csharp
-dotnet run --project src\ZSpec2Cs -- parse ..\examples\guess_game.z
-dotnet test
+```powershell
+urm python parse examples\guess_game.z           # zspec2py
+urm csharp parse examples\guess_game.z           # zspec2cs
+urm parse examples\guess_game.z                  # python is the default
+
+urm csharp generate examples\guess_game.z -o out\guess_game --backend ollama
+urm csharp check examples\guess_game.z out\guess_game
+```
+
+The first word picks the language: `python` (or `py`) or `csharp` (or `cs`, `c#`),
+with or without a leading `-`, so `urm -csharp ...` works too. Leave it out and you
+get Python. Everything after it goes to the tool unchanged, and file paths are
+relative to the folder you are in, not the repository. `urm` on its own prints a
+short usage; `urm python --help` and `urm csharp --help` list each tool's commands.
+
+There are three versions of the launcher, one per shell:
+
+| shell | file | run it as |
+|---|---|---|
+| PowerShell | `urm.ps1` | `urm` (on PATH) or `.\urm` |
+| Command Prompt | `urm.cmd` (calls `urm.ps1`) | `urm` |
+| bash (Linux, macOS, Git Bash) | `urm` | `urm` (on PATH) or `./urm` |
+
+To type plain `urm` everywhere, add the repository folder to your PATH. The Python
+side runs straight from `python\src`, so it needs no `pip install` (install
+`anthropic` if you use the Claude backend). The C# side uses `dotnet run`, so it
+needs the .NET 8 SDK and builds on first use.
+
+Each implementation's tests still run from its own folder:
+
+```powershell
+cd python;    pip install -e .[test]; python -m pytest
+cd ..\csharp; dotnet test
 ```
 
 See each folder's README for generating and checking programs, the backends, and
