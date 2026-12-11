@@ -48,3 +48,19 @@ def test_declared_bool_free_type(tmp_path):
     assert check_file(tmp_path / "g.z", HERE / "impls" / "guess_good.py").ok
     rep = check_file(tmp_path / "g.z", HERE / "impls" / "guess_string_bool.py")
     assert not rep.ok and any("True" in x for x in rep.failures[0]["failed"])
+
+
+def test_failure_shows_expected_value():
+    # for a false 'x! = e' the report says what e evaluated to and what x! was
+    rep = check_file(EX / "bounded_queue.z", HERE / "impls" / "queue_lifo.py", runs=30, steps=20)
+    failed = rep.failures[0]["failed"]
+    line = next(l for l in failed if l.startswith("expected x! = "))
+    assert ", but it is " in line and "'" not in line, line    # Z notation: no Python quotes
+
+
+def test_expected_value_in_z_notation():
+    from zspec2py.checker import zshow
+    from zspec2py.evaluator import Seq
+    assert zshow(Seq(["ZERO", "DOLLARS"])) == "<ZERO, DOLLARS>"
+    assert zshow(frozenset({("a", 1)})) == "{a |-> 1}"
+    assert zshow(True) == "TRUE"
