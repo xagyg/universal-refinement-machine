@@ -2,24 +2,26 @@
 -- An amount is input and printed in words, e.g. 126.65 becomes
 --   ONE HUNDRED AND TWENTY SIX DOLLARS AND SIXTY FIVE CENTS
 -- The dialect has no decimals, so the amount is given in whole cents
--- (126.65 is amount? = 12665). Amounts run from 0.00 to 999,999.99.
--- Words follow cheque convention: AND after HUNDRED and after THOUSAND when
--- fewer than a hundred dollars follow (ONE THOUSAND AND FIVE DOLLARS),
+-- (126.65 is amount? = 12665). Amounts run from 0.00 to
+-- 999,999,999,999,999.99 (just under a thousand trillion, short scale).
+-- Words follow cheque convention: AND after HUNDRED, and AND before the last
+-- group when it is under a hundred and a larger group comes before it
+-- (ONE THOUSAND AND FIVE DOLLARS, TWO MILLION AND SEVEN DOLLARS),
 -- ZERO for a zero part, and DOLLAR / CENT for exactly one.
 
 %% driver: NumbersToWords. Read amounts from standard input, one per line, as a
 %% decimal number with at most two decimal places (126.65, 7, 0.5, 1,250.00 with
 %% optional commas and an optional leading $). Re-prompt on anything else or on an
-%% amount above 999999.99. Convert each to cents, apply Convert, and print words!
+%% amount above 999999999999999.99. Convert each to cents, apply Convert, and print words!
 %% joined by single spaces. Stop at end of input or a blank line.
 
 WORD ::= ZERO | ONE | TWO | THREE | FOUR | FIVE | SIX | SEVEN | EIGHT | NINE
        | TEN | ELEVEN | TWELVE | THIRTEEN | FOURTEEN | FIFTEEN | SIXTEEN
        | SEVENTEEN | EIGHTEEN | NINETEEN
        | TWENTY | THIRTY | FORTY | FIFTY | SIXTY | SEVENTY | EIGHTY | NINETY
-       | HUNDRED | THOUSAND | AND | DOLLAR | DOLLARS | CENT | CENTS
+       | HUNDRED | THOUSAND | MILLION | BILLION | TRILLION | AND | DOLLAR | DOLLARS | CENT | CENTS
 
-maxAmount == 99999999
+maxAmount == 99999999999999999
 
 -- Words for 1 .. 19; 0 has no words of its own inside a number.
 small == {0 |-> <>, 1 |-> <ONE>, 2 |-> <TWO>, 3 |-> <THREE>, 4 |-> <FOUR>,
@@ -41,6 +43,11 @@ below1000 == {n : 0 .. 999 @ (n, if n < 100 then below100(n)
                                       (if n mod 100 = 0 then <>
                                        else <AND> ^ below100(n mod 100)))}
 
+-- A group of three digits followed by its scale word, or nothing for 0:
+-- scaled(126, MILLION) = <ONE, HUNDRED, AND, TWENTY, SIX, MILLION>
+scaled == {n : 0 .. 999; w : {THOUSAND, MILLION, BILLION, TRILLION} @
+             ((n, w), if n = 0 then <> else below1000(n) ^ <w>)}
+
 +-- Printer ---
 | printed : N
 +--
@@ -51,9 +58,13 @@ below1000 == {n : 0 .. 999 @ (n, if n < 100 then below100(n)
 | printed' = 0
 +--
 
--- In Convert, amount? div 100 is the dollars, amount? mod 100 the cents,
--- amount? div 100000 the thousands of dollars and (amount? div 100) mod 1000
--- the dollars below a thousand.
+-- In Convert the dollars are amount? div 100 and the cents amount? mod 100.
+-- The dollars split into groups of three digits; with c = 100 cents per dollar:
+--   trillions  amount? div (c * 10^12)            = amount? div 100000000000000
+--   billions   (amount? div (c * 10^9)) mod 1000  = (amount? div 100000000000) mod 1000
+--   millions   (amount? div (c * 10^6)) mod 1000  = (amount? div 100000000) mod 1000
+--   thousands  (amount? div (c * 10^3)) mod 1000  = (amount? div 100000) mod 1000
+--   units      (amount? div c) mod 1000           = (amount? div 100) mod 1000
 
 -- Convert an amount in cents to the words printed on the cheque.
 +-- Convert ---
@@ -64,12 +75,14 @@ below1000 == {n : 0 .. 999 @ (n, if n < 100 then below100(n)
 | amount? <= maxAmount
 | words! = (
 |   (if amount? div 100 = 0 then <ZERO>
-|    else if amount? div 100000 = 0 then below1000((amount? div 100) mod 1000)
-|    else if (amount? div 100) mod 1000 = 0
-|      then below1000(amount? div 100000) ^ <THOUSAND>
-|    else if (amount? div 100) mod 1000 < 100
-|      then below1000(amount? div 100000) ^ <THOUSAND, AND> ^ below100((amount? div 100) mod 1000)
-|    else below1000(amount? div 100000) ^ <THOUSAND> ^ below1000((amount? div 100) mod 1000))
+|    else scaled(amount? div 100000000000000, TRILLION) ^
+|         scaled((amount? div 100000000000) mod 1000, BILLION) ^
+|         scaled((amount? div 100000000) mod 1000, MILLION) ^
+|         scaled((amount? div 100000) mod 1000, THOUSAND) ^
+|         (if amount? div 100 >= 1000 and (amount? div 100) mod 1000 /= 0
+|             and (amount? div 100) mod 1000 < 100
+|          then <AND> ^ below100((amount? div 100) mod 1000)
+|          else below1000((amount? div 100) mod 1000)))
 |   ^ <(if amount? div 100 = 1 then DOLLAR else DOLLARS), AND> ^
 |   (if amount? mod 100 = 0 then <ZERO> else below100(amount? mod 100))
 |   ^ <(if amount? mod 100 = 1 then CENT else CENTS)>)
