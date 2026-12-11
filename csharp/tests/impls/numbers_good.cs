@@ -28,13 +28,13 @@ public class Printer
 
     public Dictionary<string, object?> Convert(long amount)
     {
-        if (amount > 99999999999999999) throw new PreconditionException("too large");
+        if (amount > 99999999999999) throw new PreconditionException("too large");
         long d = amount / 100, c = amount % 100;
         var w = new List<string>();
         if (d == 0) w.Add("ZERO");
         else
         {
-            foreach (var (k, name) in new[] { (1000000000000L, "TRILLION"), (1000000000L, "BILLION"), (1000000L, "MILLION"), (1000L, "THOUSAND") })
+            foreach (var (k, name) in new[] { (1000000000L, "BILLION"), (1000000L, "MILLION"), (1000L, "THOUSAND") })
             {
                 long g = d / k % 1000;
                 if (g != 0) { w.AddRange(B1000(g)); w.Add(name); }

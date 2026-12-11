@@ -15,12 +15,12 @@ class Printer:
     def __init__(self): self.printed = 0
     def abstract_state(self): return {"printed": self.printed}
     def convert(self, amount):
-        if amount > 99999999999999999: raise PreconditionError()
+        if amount > 99999999999999: raise PreconditionError()
         d, c = divmod(amount, 100)
         if d == 0: w = ["ZERO"]
         else:
             w = []
-            for k, name in [(4,"TRILLION"),(2,"MILLION"),(1,"THOUSAND")]:
+            for k, name in [(2,"MILLION"),(1,"THOUSAND")]:
                 g = (d // 1000**k) % 1000
                 if g: w += b1000(g) + [name]
             u = d % 1000
