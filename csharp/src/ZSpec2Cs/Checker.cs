@@ -136,11 +136,14 @@ public sealed class Checker
     readonly Spec spec;
     readonly Assembly asm;
     readonly Random rng;
+    readonly List<long> boundaries;   // numbers in the spec, and one either side
+    readonly double intTop;           // top of the log-scale range for random numbers
     readonly Dictionary<string, List<object>> universe;
     readonly Report report = new();
     readonly Type? refusal;
     readonly bool oz;
     Dictionary<string, object> consts = [];
+    Dictionary<string, object> defs = [];   // abbreviations, evaluated once (reset when Constants are read)
     Dictionary<string, object> lastState = [];
     // the class (state, Init, operations) being driven
     Schema curState = null!;
@@ -158,6 +161,7 @@ public sealed class Checker
         this.spec = spec;
         this.asm = asm;
         rng = new Random(seed);
+        (boundaries, intTop) = SpecNumbers(spec);
         universe = spec.Given.ToDictionary(g => g, g => Enumerable.Range(1, pool).Select(i => (object)$"{g}_{i}").ToList());
         oz = spec.Classes.Count > 0;
         Target(spec.State, spec.Init, spec.Operations);
@@ -185,7 +189,7 @@ public sealed class Checker
     {
         var b = new Dictionary<string, object>(consts);
         foreach (var (k, v) in bindings) b[k] = v;
-        return new Env(spec, b, universe);
+        return new Env(spec, b, universe) { Defs = defs };
     }
 
     /// <summary>Convert an implementation value; enum members match free-type constants
@@ -344,6 +348,7 @@ public sealed class Checker
                 }
                 consts[n] = FromClr(raw)!;
             }
+            defs = [];
             var env = MakeEnv(new Dictionary<string, object>());
             foreach (var (n, t) in decls)
                 if (!IsMember(consts[n], t, env))
@@ -643,7 +648,50 @@ public sealed class Checker
 
     // -- random values --------------------------------------------------------------------------
 
-    object Gen(object ty)
+    /// <summary>The numbers written in the spec, each with one either side, and the top of
+    /// the log-scale range for random numbers (ten times the largest, at least 1000).</summary>
+    static (List<long> Boundaries, double Top) SpecNumbers(Spec spec)
+    {
+        var found = new HashSet<long>();
+        foreach (var raw in spec.Text.Split('\n'))
+        {
+            if (raw.TrimStart().StartsWith("%%")) continue;   // informal annotations
+            try
+            {
+                foreach (var t in Lexer.Tokenize(raw))
+                    if (t.Kind == TokKind.Num && long.TryParse(t.Value, out long n)) found.Add(n);
+            }
+            catch (Exception) { }   // a line the lexer rejects has no numbers for us
+        }
+        var b = found.SelectMany(n => new[] { n - 1, n, n + 1 }).Distinct().Order().ToList();
+        double top = Math.Max(found.Select(n => Math.Abs((double)n)).DefaultIfEmpty(0).Max(), 100) * 10;
+        return (b, top);
+    }
+
+    /// <summary>Mostly small numbers, where many bugs live; for an input itself (not a number
+    /// inside a set or sequence) also the spec's own constants and one either side of them,
+    /// and numbers spread on a log scale up to ten times the largest constant, so that limits
+    /// like 999999 and large magnitudes get tested too.</summary>
+    long GenInt(IntType it, int depth)
+    {
+        long lo = it.Lo ?? -3;
+        double roll = depth == 0 ? rng.NextDouble() : 0.0;
+        if (roll >= 0.5)
+        {
+            if (roll < 0.75)
+            {
+                var pool = boundaries.Where(n => n >= lo).ToList();
+                if (pool.Count > 0) return pool[rng.Next(pool.Count)];
+            }
+            double x = Math.Pow(10, rng.NextDouble() * Math.Log10(intTop));
+            long n = x >= long.MaxValue ? long.MaxValue : (long)x;
+            if (it.Lo == null && rng.NextDouble() < 0.5) n = -n;
+            return Math.Max(lo, n);
+        }
+        return lo + rng.Next(9);
+    }
+
+    object Gen(object ty, int depth = 0)
     {
         switch (ty)
         {
@@ -665,11 +713,7 @@ public sealed class Checker
                 var l = s.Sorted();
                 return l[rng.Next(l.Count)];
             }
-            case IntType it:
-            {
-                long lo = it.Lo ?? -3;
-                return lo + rng.Next(9);
-            }
+            case IntType it: return GenInt(it, depth);
             case PowerType pt:
             {
                 int n = rng.Next(pt.NonEmpty ? 1 : 0, 4);
@@ -680,21 +724,21 @@ public sealed class Checker
                 }
                 catch (UnevaluableException)
                 {
-                    return new ZSet(Enumerable.Range(0, n).Select(_ => Gen(pt.Base)).ToList());
+                    return new ZSet(Enumerable.Range(0, n).Select(_ => Gen(pt.Base, depth + 1)).ToList());
                 }
             }
             case SeqType st:
             {
                 int n = rng.Next(st.SeqKind == "seq1" ? 1 : 0, 4);
-                return new ZSeq(Enumerable.Range(0, n).Select(_ => Gen(st.Base)).ToList());
+                return new ZSeq(Enumerable.Range(0, n).Select(_ => Gen(st.Base, depth + 1)).ToList());
             }
-            case CrossType ct: return new ZTuple(ct.Parts.Select(Gen).ToArray());
+            case CrossType ct: return new ZTuple(ct.Parts.Select(p => Gen(p, depth + 1)).ToArray());
             case FunType f:
             {
                 IEnumerable<object> keys = f.IsTotal
                     ? Z.AsSet(f.A).Sorted()
-                    : new ZSet(Enumerable.Range(0, rng.Next(4)).Select(_ => Gen(f.A)).ToList()).Sorted();
-                return new ZSet(keys.Select(k => (object)new ZTuple(k, Gen(f.B))).ToList());
+                    : new ZSet(Enumerable.Range(0, rng.Next(4)).Select(_ => Gen(f.A, depth + 1)).ToList()).Sorted();
+                return new ZSet(keys.Select(k => (object)new ZTuple(k, Gen(f.B, depth + 1))).ToList());
             }
         }
         throw new UnevaluableException($"cannot generate values of {Z.Show(ty)}");

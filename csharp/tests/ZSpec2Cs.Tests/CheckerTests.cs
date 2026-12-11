@@ -15,6 +15,11 @@ public class CheckerTests
     [InlineData("bounded_queue.z", "queue_good.cs", true, null)]
     [InlineData("bounded_queue.z", "queue_lifo.cs", false, "postcondition")]
     [InlineData("bounded_queue.z", "queue_strict.cs", false, "refusal")]
+    // these bugs only show for large inputs (thousands, billions) or for 1.00
+    [InlineData("numbers_to_words.z", "numbers_good.cs", true, null)]
+    [InlineData("numbers_to_words.z", "numbers_no_and.cs", false, "postcondition")]
+    [InlineData("numbers_to_words.z", "numbers_one_dollars.cs", false, "postcondition")]
+    [InlineData("numbers_to_words.z", "numbers_no_billion.cs", false, "postcondition")]
     public void Examples(string spec, string impl, bool ok, string? kind)
     {
         var rep = Checker.CheckFile(Paths.Example(spec), Paths.Impl(impl), runs: 30, steps: 20);

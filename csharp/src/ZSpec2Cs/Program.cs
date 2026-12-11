@@ -11,7 +11,7 @@ public static class Program
           zspec2cs check    <spec.z> <impl.cs | folder> [--runs N] [--steps N] [--seed N] [--pool N] [--json]
                             [--dialect z|objectz]
           zspec2cs generate <spec.z> [-o <folder>] [--backend claude|ollama] [--model M]
-                            [--ollama-url URL] [--num-ctx N] [--effort low|medium|high|xhigh|max]
+                            [--ollama-url URL] [--num-ctx N] [--temperature T] [--effort low|medium|high|xhigh|max]
                             [--rounds N] [--runs N] [--steps N] [--seed N] [--dialect z|objectz]
 
         parse     show the state, Init, operations and the C# interface the spec implies
@@ -97,7 +97,8 @@ public static class Program
         string backendName = a.Str("backend") ?? "claude";
         ILlmBackend backend = backendName switch
         {
-            "ollama" => new OllamaBackend(a.Str("model") ?? Generator.DefaultOllamaModel, a.Str("ollama-url"), a.Int("num-ctx", 32768)),
+            "ollama" => new OllamaBackend(a.Str("model") ?? Generator.DefaultOllamaModel, a.Str("ollama-url"), a.Int("num-ctx", 32768),
+                                            temperature: a.Double("temperature", 0.2)),
             "claude" => new ClaudeBackend(a.Str("model") ?? Generator.DefaultModel, a.Choice("effort", "high", "low", "medium", "high", "xhigh", "max")),
             _ => throw new ArgumentException($"--backend must be claude or ollama, not '{backendName}'"),
         };
@@ -152,6 +153,13 @@ sealed class Args
     {
         if (opts.GetValueOrDefault(name) is not { } s) return dflt;
         return int.TryParse(s, out int v) ? v : throw new ArgumentException($"--{name} needs a number, not '{s}'");
+    }
+
+    public double Double(string name, double dflt)
+    {
+        if (opts.GetValueOrDefault(name) is not { } s) return dflt;
+        return double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v)
+            ? v : throw new ArgumentException($"--{name} needs a number, not '{s}'");
     }
 
     /// <summary>--dialect z|objectz, or null to decide by the file's extension.</summary>

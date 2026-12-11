@@ -37,6 +37,9 @@ def main(argv=None):
                                         "http://localhost:11434)")
     g.add_argument("--num-ctx", type=int, default=32768,
                    help="Ollama context window in tokens (default 32768)")
+    g.add_argument("--temperature", type=float, default=0.2,
+                   help="Ollama temperature for round 1 (default 0.2); each repair round "
+                        "adds 0.2, up to 0.8")
     g.add_argument("spec")
     g.add_argument("-o", "--out", help="output .py path (default: next to the spec)")
     g.add_argument("--rounds", type=int, default=4, help="max generate/repair rounds")
@@ -76,7 +79,8 @@ def main(argv=None):
             from .generator import MODEL, ClaudeBackend, OllamaBackend, generate
             out = Path(a.out) if a.out else Path(a.spec).with_suffix(".py")
             if a.backend == "ollama":
-                backend = OllamaBackend(a.model or "qwen3-coder", a.ollama_url, a.num_ctx)
+                backend = OllamaBackend(a.model or "qwen3-coder", a.ollama_url, a.num_ctx,
+                                        temperature=a.temperature)
             else:
                 backend = ClaudeBackend(model=a.model or MODEL, effort=a.effort)
             rep = generate(a.spec, out, max_rounds=a.rounds, runs=a.runs, steps=a.steps,

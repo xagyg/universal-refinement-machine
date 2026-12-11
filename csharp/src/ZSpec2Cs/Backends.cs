@@ -64,11 +64,17 @@ public sealed class OllamaBackend : ILlmBackend
     public string Model { get; }
     public string Url { get; }
     public int NumCtx { get; }
+    /// <summary>Temperature for round 1; each repair round adds TemperatureStep, up to TemperatureCap.</summary>
+    public double StartTemperature { get; }
+    public double Temperature { get; private set; }
+    public const double TemperatureStep = 0.2, TemperatureCap = 0.8;
     readonly HttpClient http;
 
-    public OllamaBackend(string model = Generator.DefaultOllamaModel, string? url = null, int numCtx = 32768, int timeoutSeconds = 1800)
+    public OllamaBackend(string model = Generator.DefaultOllamaModel, string? url = null, int numCtx = 32768, int timeoutSeconds = 1800,
+                         double temperature = 0.2)
     {
         Model = model;
+        StartTemperature = Temperature = temperature;
         string u = (url ?? Environment.GetEnvironmentVariable("OLLAMA_HOST") ?? "http://localhost:11434").TrimEnd('/');
         if (u.Length == 0) u = "http://localhost:11434";
         if (!u.StartsWith("http://") && !u.StartsWith("https://")) u = "http://" + u;
@@ -80,6 +86,14 @@ public sealed class OllamaBackend : ILlmBackend
         http = new HttpClient { Timeout = TimeSpan.FromSeconds(timeoutSeconds) };
     }
 
+    /// <summary>Each repair round runs hotter, so a stuck model tries something different.</summary>
+    public double? SetRound(int round)
+    {
+        Temperature = Math.Round(Math.Min(StartTemperature + TemperatureStep * (round - 1),
+                                          Math.Max(StartTemperature, TemperatureCap)), 2);
+        return Temperature;
+    }
+
     public (string Text, object? Raw) Complete(List<ChatMessage> messages, Action<string> log)
     {
         var msgs = new JsonArray { new JsonObject { ["role"] = "system", ["content"] = Generator.SystemPrompt } };
@@ -89,7 +103,7 @@ public sealed class OllamaBackend : ILlmBackend
             ["model"] = Model,
             ["messages"] = msgs,
             ["stream"] = false,
-            ["options"] = new JsonObject { ["num_ctx"] = NumCtx, ["temperature"] = 0.2 },
+            ["options"] = new JsonObject { ["num_ctx"] = NumCtx, ["temperature"] = Temperature },
         };
         HttpResponseMessage resp;
         try

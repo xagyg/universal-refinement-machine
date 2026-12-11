@@ -30,10 +30,10 @@ can run it from any folder:
 ```powershell
 urm python parse examples\guess_game.z           # zspec2py
 urm csharp parse examples\guess_game.z           # zspec2cs
-urm parse examples\guess_game.z                  # python is the default
+urm parse examples\guess_game.z                  # language not specified - python is the default
 
-urm csharp generate examples\guess_game.z -o out\guess_game --backend ollama
-urm csharp check examples\guess_game.z out\guess_game
+urm python generate examples\guess_game.z -o out\guess_game --backend ollama
+urm python check examples\guess_game.z out\guess_game
 ```
 
 The first word picks the language: `python` (or `py`) or `csharp` (or `cs`, `c#`),

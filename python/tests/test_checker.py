@@ -19,6 +19,11 @@ EX = HERE.parent.parent / "examples"
     ("bounded_queue.z", "queue_good.py", True, None),
     ("bounded_queue.z", "queue_lifo.py", False, "postcondition"),
     ("bounded_queue.z", "queue_strict.py", False, "refusal"),
+    # these bugs only show for large inputs (thousands, billions) or for 1.00
+    ("numbers_to_words.z", "numbers_good.py", True, None),
+    ("numbers_to_words.z", "numbers_no_and.py", False, "postcondition"),
+    ("numbers_to_words.z", "numbers_one_dollars.py", False, "postcondition"),
+    ("numbers_to_words.z", "numbers_no_billion.py", False, "postcondition"),
 ])
 def test_examples(spec, impl, ok, kind):
     rep = check_file(EX / spec, HERE / "impls" / impl, runs=30, steps=20)

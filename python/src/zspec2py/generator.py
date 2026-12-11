@@ -297,11 +297,29 @@ class ClaudeBackend:
         return text, msg.content
 
 
+# Ollama's temperature rises by TEMPERATURE_STEP on each repair round, up to TEMPERATURE_CAP
+TEMPERATURE_STEP = 0.2
+TEMPERATURE_CAP = 0.8
+
+
+def unchanged_note(report: dict) -> str:
+    """Prefix for the repair prompt when the model sent back the code it sent last time."""
+    lines = []
+    for f in report.get("failures", [])[:3]:
+        lines += [l for l in (f.get("failed") or []) if "expected" in l] or [f.get("message", "")]
+    shown = "\n".join(f"  {l}" for l in lines[:3] if l)
+    return ("Your last reply is identical to the code before it, so it fails in exactly the "
+            "same way. Do not resend it: change the code so that this is fixed:\n"
+            f"{shown}\n\n")
+
+
 class OllamaBackend:
     """A local model served by Ollama (POST /api/chat). Standard library only."""
 
-    def __init__(self, model="qwen3-coder", url=None, num_ctx=32768, timeout=1800):
+    def __init__(self, model="qwen3-coder", url=None, num_ctx=32768, timeout=1800,
+                 temperature=0.2):
         self.model = model
+        self.start_temperature = self.temperature = temperature
         self.url = (url or os.environ.get("OLLAMA_HOST") or "http://localhost:11434").rstrip("/")
         if not self.url.startswith(("http://", "https://")):
             self.url = "http://" + self.url
@@ -311,6 +329,12 @@ class OllamaBackend:
             self.url += ":11434"
         self.num_ctx, self.timeout = num_ctx, timeout
 
+    def set_round(self, rnd):
+        """Each repair round runs hotter, so a stuck model tries something different."""
+        self.temperature = round(min(self.start_temperature + TEMPERATURE_STEP * (rnd - 1),
+                                     max(self.start_temperature, TEMPERATURE_CAP)), 2)
+        return self.temperature
+
     def complete(self, messages, log):
         import urllib.error
         import urllib.request
@@ -318,7 +342,7 @@ class OllamaBackend:
             "model": self.model,
             "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
             "stream": False,
-            "options": {"num_ctx": self.num_ctx, "temperature": 0.2},
+            "options": {"num_ctx": self.num_ctx, "temperature": self.temperature},
         }
         req = urllib.request.Request(self.url + "/api/chat", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -365,8 +389,11 @@ def generate(spec_path, out_path, *, max_rounds=4, runs=40, steps=25, seed=0,
         log("  with a main() from the spec's driver annotation")
     messages = [{"role": "user", "content": prompt}]
     report = {"ok": False}
+    prev_code = None
     for rnd in range(1, max_rounds + 1):
-        log(f"round {rnd}: asking {backend.model} for an implementation")
+        set_round = getattr(backend, "set_round", None)
+        temp = f" (temperature {set_round(rnd)})" if set_round else ""
+        log(f"round {rnd}: asking {backend.model} for an implementation{temp}")
         text, content = backend.complete(messages, log)
         code = extract_code(text)
         messages.append({"role": "assistant", "content": content})
@@ -375,7 +402,11 @@ def generate(spec_path, out_path, *, max_rounds=4, runs=40, steps=25, seed=0,
             messages.append({"role": "user", "content":
                              "Reply with the complete module in one ```python block."})
             continue
+        unchanged = prev_code is not None and code.strip() == prev_code.strip()
+        prev_code = code
         out_path.write_text(code, encoding="utf-8")
+        if unchanged:
+            log("  the code is identical to the previous round's")
         log(f"  wrote {out_path}; running the conformance harness")
         report = run_checker(spec_copy, out_path, runs, steps, seed + rnd)
         if report.get("ok") and want_main and not has_main(code):
@@ -395,7 +426,8 @@ def generate(spec_path, out_path, *, max_rounds=4, runs=40, steps=25, seed=0,
             log(f"  FAIL [{f.get('kind')}] {f.get('message')}")
             for line in (f.get("failed") or [])[:3]:
                 log(f"       {line}")
-        messages.append({"role": "user", "content": repair_prompt(report)})
+        messages.append({"role": "user", "content":
+                         (unchanged_note(report) if unchanged else "") + repair_prompt(report)})
     write_test(spec_copy, out_path)
     report["rounds"] = rnd
     return report
