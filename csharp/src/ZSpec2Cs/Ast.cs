@@ -50,6 +50,8 @@ public sealed class Node : IEquatable<Node>
     public static Node Implies(Node a, Node b) => new("implies", kids: [a, b]);
     public static Node Iff(Node a, Node b) => new("iff", kids: [a, b]);
     public static Node Not(Node a) => new("not", kids: [a]);
+    /// <summary>A type constraint on a variable (used by the compiler): S is the name, [0] the type.</summary>
+    public static Node TypeGoal(string name, Node type) => new("typegoal", name, kids: [type]);
     public static Node Rel(string op, Node a, Node b) => new("rel", op, kids: [a, b]);
     public static Node Quant(string q, Decl[] decls, Node? cond, Node body) => new("quant", q, kids: [cond, body], decls: decls);
     public static Node SetComp(Decl[] decls, Node? cond, Node? term) => new("setcomp", kids: [cond, term], decls: decls);

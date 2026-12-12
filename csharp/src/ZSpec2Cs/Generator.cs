@@ -368,7 +368,7 @@ public static class Generator
     /// '%% driver:' annotation in the spec also asks for a Main().</summary>
     public static Report Generate(string specPath, string outDir, ILlmBackend backend, int maxRounds = 4,
                                   int runs = 40, int steps = 25, int seed = 0, Action<string>? log = null,
-                                  string? dialect = null)
+                                  string? dialect = null, string promptExtra = "")
     {
         log ??= Console.Error.WriteLine;
         string specText = File.ReadAllText(specPath);
@@ -384,7 +384,7 @@ public static class Generator
         string codePath = Path.Combine(outDir, spec.State.Name + ".cs");
 
         bool wantMain = spec.Driver != null;
-        string prompt = FirstPrompt(spec, specText) + (wantMain ? DriverPrompt(spec) : "");
+        string prompt = FirstPrompt(spec, specText) + (wantMain ? DriverPrompt(spec) : "") + promptExtra;
         if (wantMain) log("  with a Main() from the spec's driver annotation");
         var messages = new List<ChatMessage> { new("user", prompt) };
         var report = new Report { Ok = false };
@@ -438,4 +438,99 @@ public static class Generator
         report.Rounds = Math.Min(rnd, maxRounds);
         return report;
     }
+
+    /// <summary>Hands the compiler's file to the LLM, which fills in only what is missing.</summary>
+    public static string CompiledPrompt(CompileResult result, IEnumerable<Failure>? failures = null, bool wantMain = false)
+    {
+        var todo = new List<string>();
+        if (result.Gaps.Count > 0)
+            todo.Add("These parts were not translated; their methods are stubs that throw " +
+                     "NotImplementedException. Write them:\n" + string.Join("\n", result.Gaps.Select(g => "- " + g.Text())));
+        var fs = failures?.Take(3).ToList();
+        if (fs is { Count: > 0 })
+            todo.Add("The conformance harness rejected the file; fix the cause:\n" +
+                     System.Text.Json.JsonSerializer.Serialize(fs, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        if (wantMain) todo.Add("Add class Program with public static void Main() as described above.");
+        return $"""
+
+
+            A deterministic compiler has already translated this specification into the file
+            below. Keep every translated method exactly as it is and keep its conventions: each
+            operation Op has a public Op() and an internal PlanOp() that returns a ZPlan (changes,
+            outputs, effects) without changing anything and throws ZNoCase when no case applies;
+            values inside the file use ZSet, ZSeq, ZTup, long, bool and string.
+
+            {string.Join("\n\n", todo)}
+
+            <compiled_file>
+            {result.Code}
+            </compiled_file>
+
+            Reply with the complete file in one ```csharp block.
+            """;
+    }
+
+    /// <summary>Translate the spec with the deterministic compiler into outDir (the spec copy,
+    /// &lt;State&gt;.cs and a .csproj). Parts it can't translate, checker failures and a
+    /// '%% driver:' Main() go to the fallback LLM backend, if any; fallback is a function that
+    /// makes the backend, called only when one is needed. The checker verifies the result
+    /// either way.</summary>
+    public static CompileReport CompileGenerate(string specPath, string outDir, Func<ILlmBackend>? fallback = null,
+                                                int maxRounds = 4, int runs = 40, int steps = 25, int seed = 0,
+                                                Action<string>? log = null, string? dialect = null)
+    {
+        log ??= Console.Error.WriteLine;
+        string specText = File.ReadAllText(specPath);
+        dialect = Spec.DialectFor(specPath, dialect);
+        var spec = Spec.Load(specText, dialect);
+        if (spec.State == null) throw new ZSyntaxException("no state schema found (no operation uses Delta or Xi)");
+        var result = Compiler.CompileSpec(spec, Path.GetFileName(specPath));
+        foreach (var line in result.Summary().Split('\n')) log("  " + line);
+        Directory.CreateDirectory(outDir);
+        string dirName = Path.GetFileName(Path.GetFullPath(outDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        string specCopy = Path.Combine(outDir, Path.GetFileNameWithoutExtension(specPath) + (dialect == "objectz" ? ".oz" : ".z"));
+        if (!string.Equals(Path.GetFullPath(specCopy), Path.GetFullPath(specPath), StringComparison.OrdinalIgnoreCase))
+            File.WriteAllText(specCopy, specText);
+        string codePath = Path.Combine(outDir, spec.State.Name + ".cs");
+        File.WriteAllText(codePath, result.Code);
+        File.WriteAllText(Path.Combine(outDir, dirName + ".csproj"), ProjectFile(false));
+        bool wantMain = spec.Driver != null;
+        var report = new Report { Ok = false };
+        if (result.Complete)
+        {
+            log($"compiled every operation; wrote {codePath}; running the conformance harness");
+            report = RunChecker(specCopy, codePath, runs, steps, seed);
+            if (report.Ok)
+                log($"  PASS ({report.Stats?.StepsChecked ?? report.ClassStats?.Values.Sum(s => s.StepsChecked) ?? 0} steps checked)");
+            else
+                foreach (var f in report.Failures.Take(3)) log($"  FAIL [{f.Kind}] {f.Message}");
+        }
+        bool llmNeeded = !result.Complete || !report.Ok || wantMain;
+        if (!llmNeeded || fallback == null)
+        {
+            if (wantMain)
+                log("  note: the spec's %% driver: asks for a Main(), which the compiler can't write; " +
+                    "use --fallback claude or ollama to have the LLM add it");
+            if (!result.Complete)
+                log($"  {result.Gaps.Count} part(s) left as stubs; use --fallback claude or ollama to have the LLM write them");
+            report.Rounds = 0;
+            return new CompileReport(report, result, false);
+        }
+        var backend = fallback();
+        var reasons = new List<string>();
+        if (result.Gaps.Count > 0) reasons.Add("the untranslated parts");
+        if (result.Complete && !report.Ok) reasons.Add("the checker failures");
+        if (wantMain) reasons.Add("Main()");
+        log($"handing the file to {backend.Model} for: {string.Join(", ", reasons)}");
+        string extra = CompiledPrompt(result, report.Ok ? null : report.Failures, wantMain);
+        var rep = Generate(specPath, outDir, backend, maxRounds, runs, steps, seed, log, dialect, extra);
+        return new CompileReport(rep, result, true);
+    }
+}
+
+/// <summary>The result of CompileGenerate: the checker's report, what the compiler translated,
+/// and whether the LLM was used.</summary>
+public sealed record CompileReport(Report Report, CompileResult Compiled, bool UsedLlm)
+{
+    public bool Ok => Report.Ok;
 }

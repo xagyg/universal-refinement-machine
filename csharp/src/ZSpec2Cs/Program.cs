@@ -10,14 +10,18 @@ public static class Program
           zspec2cs parse    <spec.z> [--dialect z|objectz]
           zspec2cs check    <spec.z> <impl.cs | folder> [--runs N] [--steps N] [--seed N] [--pool N] [--json]
                             [--dialect z|objectz]
-          zspec2cs generate <spec.z> [-o <folder>] [--backend claude|ollama] [--model M]
+          zspec2cs generate <spec.z> [-o <folder>] [--backend compile|claude|ollama] [--model M]
+                            [--fallback claude|ollama|none]
                             [--ollama-url URL] [--num-ctx N] [--temperature T] [--effort low|medium|high|xhigh|max]
                             [--rounds N] [--runs N] [--steps N] [--seed N] [--dialect z|objectz]
 
         parse     show the state, Init, operations and the C# interface the spec implies
         check     compile a C# implementation and check it against the spec
-        generate  write a C# implementation with an LLM (Claude by default, or local Ollama),
-                  check it, and repair it until it passes
+        generate  write a C# implementation and check it. By default (--backend compile) a
+                  deterministic compiler translates the spec without an LLM and hands only
+                  what it can't translate to --fallback (local Ollama by default; none to
+                  never call an LLM). --backend claude or ollama has an LLM write the whole
+                  file, check it, and repair it until it passes
 
         --dialect  the spec language: objectz for Object-Z classes; the default is objectz
                    for .oz files and z otherwise
@@ -89,19 +93,38 @@ public static class Program
         return rep.Ok ? 0 : 1;
     }
 
+    static void MakeBackendCheck(string name)
+    {
+        if (name is not ("claude" or "ollama"))
+            throw new ArgumentException($"--fallback must be claude, ollama or none, not '{name}'");
+    }
+
+    static ILlmBackend MakeBackend(Args a, string backendName) => backendName switch
+    {
+        "ollama" => new OllamaBackend(a.Str("model") ?? Generator.DefaultOllamaModel, a.Str("ollama-url"), a.Int("num-ctx", 32768),
+                                      temperature: a.Double("temperature", 0.2)),
+        "claude" => new ClaudeBackend(a.Str("model") ?? Generator.DefaultModel, a.Choice("effort", "high", "low", "medium", "high", "xhigh", "max")),
+        _ => throw new ArgumentException($"--backend must be claude, ollama or compile, not '{backendName}'"),
+    };
+
     static int GenerateCmd(Args a)
     {
         a.Need(1, "generate <spec.z>");
         string specPath = a.Pos[0];
         string outDir = a.Str("o") ?? a.Str("out") ?? Path.Combine("out", Path.GetFileNameWithoutExtension(specPath));
-        string backendName = a.Str("backend") ?? "claude";
-        ILlmBackend backend = backendName switch
+        string backendName = a.Str("backend") ?? "compile";
+        if (backendName == "compile")
         {
-            "ollama" => new OllamaBackend(a.Str("model") ?? Generator.DefaultOllamaModel, a.Str("ollama-url"), a.Int("num-ctx", 32768),
-                                            temperature: a.Double("temperature", 0.2)),
-            "claude" => new ClaudeBackend(a.Str("model") ?? Generator.DefaultModel, a.Choice("effort", "high", "low", "medium", "high", "xhigh", "max")),
-            _ => throw new ArgumentException($"--backend must be claude or ollama, not '{backendName}'"),
-        };
+            string fb = a.Str("fallback") ?? "ollama";
+            Func<ILlmBackend>? factory = fb == "none" ? null : () => MakeBackend(a, fb);
+            if (fb != "none") MakeBackendCheck(fb);
+            var cr = Generator.CompileGenerate(specPath, outDir, factory, maxRounds: a.Int("rounds", 4), runs: a.Int("runs", 40),
+                                               steps: a.Int("steps", 25), seed: a.Int("seed", 0), dialect: a.Dialect());
+            string how = cr.UsedLlm ? $"after {cr.Report.Rounds} LLM round(s)" : "with no LLM rounds";
+            Console.WriteLine($"{outDir} {(cr.Ok ? "PASSES" : "still FAILS")} the spec {how}; re-check: zspec2cs check {specPath} {outDir}");
+            return cr.Ok ? 0 : 1;
+        }
+        ILlmBackend backend = MakeBackend(a, backendName);
         var rep = Generator.Generate(specPath, outDir, backend, maxRounds: a.Int("rounds", 4), runs: a.Int("runs", 40),
                                      steps: a.Int("steps", 25), seed: a.Int("seed", 0), dialect: a.Dialect());
         string status = rep.Ok ? "PASSES" : "still FAILS";

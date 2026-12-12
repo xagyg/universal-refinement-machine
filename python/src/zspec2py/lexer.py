@@ -95,18 +95,33 @@ def tokenize(text: str, first_line: int = 1) -> list[Tok]:
     return _clean_newlines(toks)
 
 
+_OPERAND_END = {")", "]", "}", "|)", "<>", "~"}
+
+
 def _clean_newlines(toks: list[Tok]) -> list[Tok]:
     out: list[Tok] = []
     depth = 0
+    seq_depth = 0  # open sequence literals <a, b, ...>
+    closers = set()  # ids of the '>' tokens that close a sequence literal
     for idx, t in enumerate(toks):
         if t.kind == "NL":
             nxt = next((u for u in toks[idx + 1:] if u.kind != "NL"), None)
             prev = out[-1] if out else None
-            if (prev is None or depth > 0 or prev.kind == "NL" or prev.value in _CONT_AFTER
+            # a '>' that closes <x?> ends an expression; only greater-than continues
+            cont = prev is not None and prev.value in _CONT_AFTER and id(prev) not in closers
+            if (prev is None or depth > 0 or seq_depth > 0 or prev.kind == "NL" or cont
                     or nxt is None or nxt.value in _CONT_BEFORE):
                 continue
             out.append(t)
             continue
+        prev = out[-1] if out else None
+        if t.value == "<" and t.kind == "OP" and not (
+                prev is not None and (prev.kind in ("IDENT", "NUM") or id(prev) in closers
+                                      or prev.value in _OPERAND_END)):
+            seq_depth += 1  # '<' where an operand is expected opens a sequence
+        elif t.value == ">" and t.kind == "OP" and seq_depth > 0:
+            seq_depth -= 1
+            closers.add(id(t))
         if t.value in ("(", "[", "{", "(|"):
             depth += 1
         elif t.value in (")", "]", "}", "|)"):
