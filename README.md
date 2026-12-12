@@ -51,8 +51,7 @@ that reads your guesses and prints the answers.
 
 Type a number from 1 to 100 and press Enter. The program answers `too low`, `too high`
 or `correct`, and asks again if you type anything else. When you guess right it prints
-`You got it in <n> guesses.` and stops. Halving the range each time (50, then 25 or 75,
-and so on) always wins in seven guesses or fewer.
+`You got it in <n> guesses.` and stops.
 
 No Ollama? With `--fallback none` no LLM is called and there is no `main()`, but you
 can play by calling the game's class from Python:
