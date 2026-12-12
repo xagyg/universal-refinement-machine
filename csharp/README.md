@@ -125,8 +125,8 @@ zspec2cs parse ..\examples\guess_game.z
 after the state schema, `Game.cs`), a copy of the spec and a `.csproj`, so the result
 builds and runs on its own. `check` takes a `.cs` file or a folder (every `.cs` in it,
 `bin` and `obj` skipped). Options: `--rounds` (default 4), `--runs`/`--steps` (harness
-size), `--seed`, `--model`; `check` also takes `--pool` (atoms per given set) and
-`--json`.
+size), `--seed`, `--model`, `--optimize` (see [Faster code](#faster-code---optimize));
+`check` also takes `--pool` (atoms per given set) and `--json`.
 
 ### Backends
 
@@ -173,6 +173,8 @@ variables) and prints the code that computes them:
 | `A or B` | try `A`, then `B`, each with the rest of the predicate |
 | `A => B`, with `A` known | `if (A) ...` |
 | `exists k : S @ P` | `k` from an equation in `P`, else the elements of `S` tried in order |
+| an equation with one unknown inside `+`, `-`, `*` by a number, or `x * x` (`n' + 1 = n`, `3 * k = x?`, `k * k = x?`) | the unknown solved for (`n - 1`, `x div 3`, a whole square root) and checked, instead of a search |
+| `x? in {k : S @ t}` | `k` solved from `t = x?` when it can be, instead of building the set |
 | `y! in S`, nothing else fixing `y!` | the first element of `S` that works |
 | `a.Op`, `a.INIT`, `and a : S @ a.Op` (Object-Z) | the other objects' changes, planned first and made only if every part succeeds |
 | an after-state variable nothing constrains | keeps its value (in Init: 0, `{}`, `<>`, ...) |
@@ -192,6 +194,41 @@ check and repair loop runs. `--fallback none` leaves the stubs in place. A `%% d
 Main() is informal English, so it always needs the fallback; without one, the class is
 compiled and Main() is skipped with a note. The LLM backend is only started when
 something needs it.
+
+## Faster code (`--optimize`)
+
+The compiled code is correct but literal: `#{k : 1 .. n @ k}` builds the set to count it.
+`--optimize` (with `--backend compile`) hands the passing file to the `--fallback` LLM and
+asks for a faster version with exactly the same behaviour:
+
+```bash
+dotnet run --project src/ZSpec2Cs -- generate ../examples/numbers_to_words.z -o out/numbers_to_words --optimize
+```
+
+A candidate is kept only if
+
+1. it passes the conformance checker,
+2. it behaves exactly like the compiled file when both are driven with the same random
+   operation sequences, including the spec's own numbers and one either side of them
+   (three seeds, twice the usual number of runs and steps): the same refusals, the same
+   outputs, the same abstract state after every call; where the spec allows several
+   answers, it must make the same choice, and
+3. it spends at most 1/1.1 of the time in its operations on those calls.
+
+A failing or different candidate goes back to the LLM with the failure or the first
+difference, for up to three rounds. If none passes, the compiled file stays, so the
+worst case is a wasted LLM call, never wrong code. The checker and the comparison
+sample inputs rather than prove anything, so a bug on an input neither tries is still
+possible, but the comparison makes it unlikely. A Program class with Main() is kept as it is.
+
+The comparison is also a command of its own, for any two implementations of a spec:
+
+```bash
+dotnet run --project src/ZSpec2Cs -- compare ../examples/bounded_queue.z out/queue_a out/queue_b
+```
+
+It prints `SAME on N steps`, or the first step where they differ, and the time each spent
+in its operations.
 
 ## Command-line programs (`%% driver:`)
 
@@ -309,13 +346,13 @@ src/ZSpec2Cs/Values.cs       Z values and lazy types (sets, sequences, tuples, P
 src/ZSpec2Cs/Evaluator.cs    finite evaluation of Z predicates
 src/ZSpec2Cs/Interop.cs      Z values <-> C# values
 src/ZSpec2Cs/ImplLoader.cs   compiles an implementation in memory with Roslyn
-src/ZSpec2Cs/Checker.cs      random-sequence conformance harness and its report
+src/ZSpec2Cs/Checker.cs      random-sequence conformance harness and its report; Compare (--optimize)
 src/ZSpec2Cs/Generator.cs    prompts and the generate/check/repair loop
 src/ZSpec2Cs/Compiler.cs     the deterministic spec-to-C# compiler (--backend compile)
 src/ZSpec2Cs/Backends.cs     Claude (Anthropic SDK) and Ollama backends
-src/ZSpec2Cs/Program.cs      the zspec2cs command (parse, check, generate)
+src/ZSpec2Cs/Program.cs      the zspec2cs command (parse, check, compare, generate)
 ../examples/                 birthday_book.z, bounded_queue.z, guess.z, guess_game.z, guess_braces.z
-tests/ZSpec2Cs.Tests/        xUnit: parser/evaluator, dialect, checker, compiler, generator loop
+tests/ZSpec2Cs.Tests/        xUnit: parser/evaluator, dialect, checker, compiler, --optimize, generator loop
                              (fake model, fake Ollama server, fake Anthropic API)
 tests/impls/                 hand-written good and buggy implementations the tests check
 out/                         your generated programs (ignored by .gitignore)

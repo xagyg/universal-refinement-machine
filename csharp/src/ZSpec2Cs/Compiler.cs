@@ -80,11 +80,12 @@ sealed class CScope
     public string Eff = "[]";                      // the effects list so far
     public HashSet<string> NonNeg = [];            // names known to be >= 0
     public HashSet<string> Tested = [];            // conditions already tested
+    public Dictionary<string, Ex> Memo = [];       // code already computed into a local -> that local
 
     public CScope Copy() => new()
     {
         Cls = Cls, B = new(B), Types = new(Types), After = new(After), Mode = Mode, Eff = Eff,
-        NonNeg = new(NonNeg), Tested = new(Tested),
+        NonNeg = new(NonNeg), Tested = new(Tested), Memo = new(Memo),
     };
 }
 
@@ -256,7 +257,7 @@ public sealed class Compiler
             case "prefix":
                 return n.S switch
                 {
-                    "#" or "max" or "min" => "int",
+                    "#" or "max" or "min" or "isqrt" => "int",
                     "dom" or "ran" => "set",
                     "tail" or "front" or "rev" => "seq",
                     _ => null,
@@ -405,6 +406,7 @@ public sealed class Compiler
         }
         if (op == "rev") return new($"Zrt.Rev({E(e, sc).Code})", "object");
         if (op is "first" or "second") return new($"Zrt.{(op == "first" ? "First" : "Second")}({E(e, sc).Code})", "object");
+        if (op == "isqrt") return new($"Zrt.Isqrt({L(E(e, sc))})", "long");  // made by the solver, never in a spec
         throw new UntranslatableException($"{op} {Unparse.Text(e)}: the type or operator {op} is not supported in an expression");
     }
 
@@ -628,6 +630,15 @@ public sealed class Compiler
         var pad = Pad(ind);
         if (goals.Count == 0) { finish(sc, output, ind); return; }
         List<Node> Rest(int i) => goals.Where((_, j) => j != i).ToList();
+        // 0. exists (and e in {k : S @ t}) whose variables equations fix: solve for them
+        // instead of testing by search, even when every free name is known
+        for (int i = 0; i < goals.Count; i++)
+            if (AsExists(goals[i]) is { } q && SolvableExists(q, sc))
+            {
+                var (added, sc2) = OpenExists(q, sc);
+                Solve([.. added, .. Rest(i)], sc2, output, ind, finish);
+                return;
+            }
         // 1. tests: every name known
         for (int i = 0; i < goals.Count; i++)
         {
@@ -652,6 +663,17 @@ public sealed class Compiler
                 sc = sc.Copy();
                 Assign(v, e, sc, output, pad);
                 Solve(Rest(i), sc, output, ind, finish);
+                return;
+            }
+        // 2b. equations solved for their one unknown (k * k = x?, n' + 1 = n, x in {e}): one
+        // computed value instead of a search. Whole division and square roots may miss, so
+        // then the equation stays as a test.
+        for (int i = 0; i < goals.Count; i++)
+            if (Solved(goals[i], sc) is var (v, e, exact))
+            {
+                sc = sc.Copy();
+                Assign(v, e, sc, output, pad);
+                Solve(exact ? Rest(i) : goals, sc, output, ind, finish);
                 return;
             }
         // 3. operations on other objects
@@ -710,24 +732,8 @@ public sealed class Compiler
         {
             var g = goals[i];
             if (g.Kind != "quant" || g.S != "exists") continue;
-            sc = sc.Copy();
-            var mapping = new Dictionary<string, string>();
-            foreach (var d in g.Decls)
-            {
-                if (d is not VarDecl v) throw new UntranslatableException("schema references in a quantifier");
-                mapping[v.Name] = $"{v.Name}#{++counter}";
-            }
-            var added = new List<Node>();
-            foreach (var v in g.Decls.Cast<VarDecl>())
-            {
-                var zn = mapping[v.Name];
-                var t = Ast.Rename(v.Type, mapping);
-                sc.Types[zn] = t;
-                added.Add(Node.Rel("in", Node.Name(zn), t));
-            }
-            foreach (var part in new[] { g[0], g[1] })
-                if (part != null) added.Add(Ast.Rename(part, mapping));
-            Solve([.. added, .. Rest(i)], sc, output, ind, finish);
+            var (added, sc2) = OpenExists(g, sc);
+            Solve([.. added, .. Rest(i)], sc2, output, ind, finish);
             return;
         }
         // 7. a choice: v in S with S known and listable
@@ -792,6 +798,144 @@ public sealed class Compiler
         Cases(cases.Skip(1).ToList(), rest, sc, output, ind, finish);
     }
 
+    /// <summary>The goals of exists x : T | P @ Q with x renamed to a fresh unknown.</summary>
+    (List<Node>, CScope) OpenExists(Node g, CScope sc)
+    {
+        sc = sc.Copy();
+        var mapping = new Dictionary<string, string>();
+        foreach (var d in g.Decls)
+        {
+            if (d is not VarDecl v) throw new UntranslatableException("schema references in a quantifier");
+            mapping[v.Name] = $"{v.Name}#{++counter}";
+        }
+        var added = new List<Node>();
+        foreach (var v in g.Decls.Cast<VarDecl>())
+        {
+            var zn = mapping[v.Name];
+            var t = Ast.Rename(v.Type, mapping);
+            sc.Types[zn] = t;
+            added.Add(Node.Rel("in", Node.Name(zn), t));
+        }
+        foreach (var part in new[] { g[0], g[1] })
+            if (part != null) added.Add(Ast.Rename(part, mapping));
+        return (added, sc);
+    }
+
+    /// <summary>An exists for a goal that is one: e in {k : S | P @ t} is exists k : S | P @ t = e.</summary>
+    static Node? AsExists(Node g)
+    {
+        if (g.Kind == "quant" && g.S == "exists") return g;
+        if (g.Kind == "rel" && g.S == "in" && g[1]!.Kind == "setcomp")
+        {
+            var sc = g[1]!;
+            var term = sc[1];
+            if (term == null)
+            {
+                if (sc.Decls.Length != 1 || sc.Decls[0] is not VarDecl v) return null;
+                term = Node.Name(v.Name);
+            }
+            return Node.Quant("exists", sc.Decls, sc[0], Node.Rel("=", term, g[0]!));
+        }
+        return null;
+    }
+
+    /// <summary>Whether every variable of the exists is fixed by an equation of its body whose
+    /// other side names no variable of the exists.</summary>
+    bool SolvableExists(Node q, CScope sc)
+    {
+        if (q.Decls.Any(d => d is not VarDecl)) return false;
+        var bound = q.Decls.Cast<VarDecl>().Select(d => d.Name).ToHashSet();
+        var inner = sc.Copy();
+        foreach (var d in q.Decls.Cast<VarDecl>()) inner.Types[d.Name] = d.Type;
+        var conj = Flatten(new[] { q[0], q[1] }.Where(x => x != null).Select(x => x!).ToList());
+        foreach (var v in bound)
+        {
+            bool ok = false;
+            foreach (var c in conj)
+            {
+                if (c.Kind != "rel" || c.S != "=") continue;
+                foreach (var (side, other) in new[] { (c[0]!, c[1]!), (c[1]!, c[0]!) })
+                {
+                    var fs = Ast.FreeNames(side).Where(bound.Contains).ToHashSet();
+                    if (fs.Count == 1 && fs.Contains(v) && !Ast.FreeNames(other).Overlaps(bound) && CountName(side, v) <= 2
+                        && (IsName(side, v) || Invert(side, other, v, inner) != null))
+                        ok = true;
+                }
+            }
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    static bool IsName(Node n, string z) => n.Kind == "name" && n.S == z;
+
+    /// <summary>How often the name z occurs in node.</summary>
+    static int CountName(Node? node, string z)
+    {
+        if (node == null) return 0;
+        if (IsName(node, z)) return 1;
+        return node.Kids.Sum(k => CountName(k, z)) + node.Decls.OfType<VarDecl>().Sum(d => CountName(d.Type, z));
+    }
+
+    /// <summary>(x, e, exact) when goal g has at most one solution for its one unknown x, and
+    /// e computes it: x = e inverted through +, -, unary minus, succ, * by a nonzero literal
+    /// and x * x for a non-negative x, or x in {e}. Unless exact (whole division and square
+    /// roots are not), the goal must still be tested.</summary>
+    (string, Node, bool)? Solved(Node g, CScope sc)
+    {
+        if (g.Kind == "rel" && g.S == "in" && g[0]!.Kind == "name" && g[1]!.Kind == "setlit" && g[1]!.Kids.Length == 1
+            && Unknowns(g[0]!, sc).SetEquals([g[0]!.S!]) && Known(g[1]!, sc))
+            return (g[0]!.S!, g[1]![0]!, true);
+        if (g.Kind != "rel" || g.S != "=") return null;
+        foreach (var (side, other) in new[] { (g[0]!, g[1]!), (g[1]!, g[0]!) })
+        {
+            if (side.Kind == "name" || !Known(other, sc) || Contains(other, "promote", "dist")) continue;
+            var xs = Unknowns(side, sc);
+            if (xs.Count != 1) continue;
+            var x = xs.First();
+            if (CountName(side, x) > 2) continue;
+            if (Invert(side, other, x, sc) is var (e, exact)) return (x, e, exact);
+        }
+        return null;
+    }
+
+    bool NonNegVar(string x, CScope sc) =>
+        NonNeg(Node.Name(x), sc) ||
+        (sc.Types.TryGetValue(x, out var t) && t.Kind == "bin" && t.S == ".." && t[0]!.Kind == "num" && t[0]!.Num >= 0);
+
+    /// <summary>(e, exact): side = target solved for x, or null.</summary>
+    (Node, bool)? Invert(Node side, Node target, string x, CScope sc)
+    {
+        bool exact = true;
+        while (!IsName(side, x))
+        {
+            if (side.Kind == "neg") (side, target) = (side[0]!, Node.Neg(target));
+            else if (side.Kind == "apply" && IsName(side[0]!, "succ")) (side, target) = (side[1]!, Node.Bin("-", target, Node.Number(1)));
+            else if (side.Kind == "bin" && side.S == "*" && IsName(side[0]!, x) && IsName(side[1]!, x))
+            {
+                if (!NonNegVar(x, sc)) return null;
+                (side, target, exact) = (side[0]!, Node.Prefix("isqrt", target), false);
+            }
+            else if (side.Kind == "bin" && side.S is "+" or "-" or "*")
+            {
+                var (op, a, b) = (side.S, side[0]!, side[1]!);
+                bool inA = CountName(a, x) > 0, inB = CountName(b, x) > 0;
+                if (inA && inB) return null;
+                if (op == "+") (side, target) = inA ? (a, Node.Bin("-", target, b)) : (b, Node.Bin("-", target, a));
+                else if (op == "-") (side, target) = inA ? (a, Node.Bin("+", target, b)) : (b, Node.Bin("-", a, target));
+                else
+                {
+                    var k = inA ? b : a;
+                    if (k.Kind != "num" || k.Num == 0) return null;
+                    (side, target) = (inA ? a : b, Node.Bin("div", target, k));
+                    exact = exact && Math.Abs(k.Num) == 1;
+                }
+            }
+            else return null;
+        }
+        return (target, exact);
+    }
+
     (string, Node)? Definition(Node g, CScope sc)
     {
         if (g.Kind != "rel" || g.S != "=") return null;
@@ -816,11 +960,16 @@ public sealed class Compiler
             sc.B[v] = ex;  // unchanged: no assignment needed
         else if (Regex.IsMatch(ex.Code, @"^@?[A-Za-z_]\w*(\.\w+)?$") && !v.EndsWith('!') && ex.Ty == ty)
             sc.B[v] = ex;
+        else if (sc.Memo.TryGetValue(ty + " " + Strip(As(ex, ty)), out var known))
+            sc.B[v] = known;  // the same value was worked out already
         else
         {
             var py = Local(v);
-            output.Add(Wrap($"{pad}{ty} {py} = {Strip(As(ex, ty))};"));
+            var code = Strip(As(ex, ty));
+            output.Add(Wrap($"{pad}{ty} {py} = {code};"));
             sc.B[v] = new(py, ty);
+            if (!Regex.IsMatch(code, @"^(-?\d+L?|""[^""]*""|true|false|ZSet\.Empty|ZSeq\.Empty)$"))
+                sc.Memo[ty + " " + code] = sc.B[v];
         }
         if (NonNeg(e, sc)) sc.NonNeg.Add(v);
     }
@@ -1665,6 +1814,16 @@ public sealed class Compiler
             }
 
             public static long Mod(long a, long b) => a - b * Div(a, b);
+
+            /// <summary>The whole square root of n, or -1 when n is negative (then no square is n).</summary>
+            public static long Isqrt(long n)
+            {
+                if (n < 0) return -1;
+                long r = (long)Math.Sqrt(n);
+                while (r * r > n) r--;
+                while ((r + 1) * (r + 1) <= n) r++;
+                return r;
+            }
 
             public static ZSet Override(object f, object g)
             {

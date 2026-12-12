@@ -203,6 +203,16 @@ def _apply(f, x):
     if isinstance(r, Seq):
         return frozenset(r)
     return frozenset(p[1] for p in r)''',
+    "_isqrt": '''def _isqrt(n):
+    """The whole square root of n, or -1 when n is negative (then no square is n)."""
+    if n < 0:
+        return -1
+    r = int(n ** 0.5)
+    while r * r > n:
+        r -= 1
+    while (r + 1) * (r + 1) <= n:
+        r += 1
+    return r''',
     "_div": '''def _div(a, b):
     if b == 0:
         raise _NoCase("division by zero")
@@ -305,6 +315,15 @@ def _flatten(goals):
     return out
 
 
+def _count_name(node, z):
+    """How often the name z occurs in node."""
+    if node == ("name", z):
+        return 1
+    return sum(_count_name(x, z) for x in node if isinstance(x, tuple)) + \
+        sum(_count_name(y, z) for x in node if isinstance(x, list)
+            for y in x if isinstance(y, tuple))
+
+
 def _contains(node, kinds):
     if not isinstance(node, tuple) or not node:
         return False
@@ -325,12 +344,14 @@ class Scope:
         self.eff = "[]"  # Python name of the effects list so far
         self.nonneg = set()  # names known to be >= 0
         self.tested = set()  # conditions already tested (or implied by the invariant)
+        self.memo = {}  # code already computed into a local -> that local
 
     def copy(self):
         s = Scope.__new__(Scope)
         s.cls, s.types, s.after, s.mode = self.cls, dict(self.types), set(self.after), self.mode
         s.b, s.eff, s.nonneg = dict(self.b), self.eff, set(self.nonneg)
         s.tested = set(self.tested)
+        s.memo = dict(self.memo)
         return s
 
 
@@ -469,7 +490,7 @@ class Compiler:
                 return "set"
             if n[1] in ("tail", "front", "rev"):
                 return "seq"
-            if n[1] in ("max", "min"):
+            if n[1] in ("max", "min", "isqrt"):
                 return "int"
             return None
         if k in ("setlit", "setcomp", "image", "inverse"):
@@ -622,6 +643,8 @@ class Compiler:
             return f"{self.need('_rev')}({self.ex(e, sc)})"
         if op in ("first", "second"):
             return f"{self.paren(e, sc)}[{0 if op == 'first' else 1}]"
+        if op == "isqrt":  # made by the solver, never written in a spec
+            return f"{self.need('_isqrt')}({self.ex(e, sc)})"
         raise Untranslatable(f"{op} {unparse(e)}: the type or operator {op} is not "
                              f"supported in an expression")
 
@@ -818,6 +841,13 @@ class Compiler:
         if not goals:
             finish(sc, out, ind)
             return
+        # 0. exists (and e in {k : S @ t}) whose variables equations fix: solve for
+        # them instead of testing by search, even when every free name is known
+        for i, g in enumerate(goals):
+            q = self._as_exists(g)
+            if q is not None and self._solvable_exists(q, sc):
+                new, sc = self._open_exists(q, sc)
+                return self.solve(new + goals[:i] + goals[i + 1:], sc, out, ind, finish)
         # 1. tests: every name known
         for i, g in enumerate(goals):
             if self.known(g, sc):
@@ -849,6 +879,17 @@ class Compiler:
                 rest = goals[:i] + goals[i + 1:]
                 sc = sc.copy()
                 self.assign(v, e, sc, out, pad)
+                return self.solve(rest, sc, out, ind, finish)
+        # 2b. equations solved for their one unknown (k * k = x?, n' + 1 = n, x in {e}):
+        # one computed value instead of a search. Whole division and square roots may
+        # miss, so then the equation stays as a test.
+        for i, g in enumerate(goals):
+            d = self._solved(g, sc)
+            if d:
+                v, e, exact = d
+                sc = sc.copy()
+                self.assign(v, e, sc, out, pad)
+                rest = goals[:i] + goals[i + 1:] if exact else goals
                 return self.solve(rest, sc, out, ind, finish)
         # 3. operations on other objects
         for i, g in enumerate(goals):
@@ -890,22 +931,8 @@ class Compiler:
         # 6. exists: its variables become unknowns, with their types as goals
         for i, g in enumerate(goals):
             if g[0] == "quant" and g[1] == "exists":
-                rest = goals[:i] + goals[i + 1:]
-                sc = sc.copy()
-                new = []
-                mapping = {}
-                for d in g[2]:
-                    if d[0] != "var":
-                        raise Untranslatable("schema references in a quantifier")
-                    zn = f"{d[1]}#{self._counter()}"
-                    mapping[d[1]] = zn
-                for d in g[2]:
-                    zn = mapping[d[1]]
-                    t = rename(d[2], mapping)
-                    sc.types[zn] = t
-                    new.append(("rel", "in", ("name", zn), t))
-                body = [rename(x, mapping) for x in (g[3], g[4]) if x is not None]
-                return self.solve(new + body + rest, sc, out, ind, finish)
+                new, sc = self._open_exists(g, sc)
+                return self.solve(new + goals[:i] + goals[i + 1:], sc, out, ind, finish)
         # 7. a choice: v in S with S known and listable
         for i, g in enumerate(goals):
             if g[0] == "rel" and g[1] == "in" and g[2][0] == "name" \
@@ -949,6 +976,62 @@ class Compiler:
         raise Untranslatable("can't solve for " + ", ".join(sorted(blocking) or ["-"]),
                              [unparse(g) for g in hard])
 
+    def _open_exists(self, g, sc):
+        """The goals of exists x : T | P @ Q with x renamed to a fresh unknown."""
+        sc = sc.copy()
+        new = []
+        mapping = {}
+        for d in g[2]:
+            if d[0] != "var":
+                raise Untranslatable("schema references in a quantifier")
+            mapping[d[1]] = f"{d[1]}#{self._counter()}"
+        for d in g[2]:
+            zn = mapping[d[1]]
+            t = rename(d[2], mapping)
+            sc.types[zn] = t
+            new.append(("rel", "in", ("name", zn), t))
+        body = [rename(x, mapping) for x in (g[3], g[4]) if x is not None]
+        return new + body, sc
+
+    @staticmethod
+    def _as_exists(g):
+        """exists for a goal that is one: e in {k : S | P @ t} is exists k : S | P @ t = e."""
+        if g[0] == "quant" and g[1] == "exists":
+            return g
+        if g[0] == "rel" and g[1] == "in" and g[3][0] == "setcomp":
+            _, decls, cond, term = g[3]
+            if term is None:
+                if len(decls) != 1 or decls[0][0] != "var":
+                    return None
+                term = ("name", decls[0][1])
+            return ("quant", "exists", decls, cond, ("rel", "=", term, g[2]))
+        return None
+
+    def _solvable_exists(self, q, sc):
+        """Whether every variable of the exists is fixed by an equation of its body
+        whose other side names no variable of the exists."""
+        if any(d[0] != "var" for d in q[2]):
+            return False
+        bound = {d[1] for d in q[2]}
+        inner = sc.copy()
+        for d in q[2]:
+            inner.types[d[1]] = d[2]
+        conj = _flatten([x for x in (q[3], q[4]) if x is not None])
+        for v in bound:
+            ok = False
+            for c in conj:
+                if c[0] != "rel" or c[1] != "=":
+                    continue
+                for side, other in ((c[2], c[3]), (c[3], c[2])):
+                    fs = free_names(side) & bound
+                    if fs == {v} and not (free_names(other) & bound) and \
+                            _count_name(side, v) <= 2 and \
+                            (side == ("name", v) or self._invert(side, other, v, inner) is not None):
+                        ok = True
+            if not ok:
+                return False
+        return True
+
     def _counter(self):
         self.fresh_n += 1
         return self.fresh_n
@@ -972,6 +1055,73 @@ class Compiler:
                 return side[1], other
         return None
 
+    def _solved(self, g, sc):
+        """(x, e, exact) when goal g has at most one solution for its one unknown x,
+        and e computes it: x = e inverted through +, -, unary minus, succ, * by a
+        nonzero literal and x * x for a non-negative x, or x in {e}. Unless exact (whole
+        division and square roots are not), the goal must still be tested."""
+        if g[0] == "rel" and g[1] == "in" and g[2][0] == "name" and g[3][0] == "setlit" \
+                and len(g[3][1]) == 1 and self.unknowns(g[2], sc) == {g[2][1]} \
+                and self.known(g[3], sc):
+            return g[2][1], g[3][1][0], True
+        if g[0] != "rel" or g[1] != "=":
+            return None
+        for side, other in ((g[2], g[3]), (g[3], g[2])):
+            if side[0] == "name" or not self.known(other, sc) or \
+                    _contains(other, ("promote", "dist")):
+                continue
+            xs = self.unknowns(side, sc)
+            if len(xs) != 1:
+                continue
+            [x] = xs
+            if _count_name(side, x) > 2:
+                continue
+            inv = self._invert(side, other, x, sc)
+            if inv is not None:
+                return x, inv[0], inv[1]
+        return None
+
+    def _nonneg_var(self, x, sc):
+        if self.nonneg(("name", x), sc):
+            return True
+        t = sc.types.get(x)
+        return t is not None and t[0] == "bin" and t[1] == ".." and t[2][0] == "num" \
+            and t[2][1] >= 0
+
+    def _invert(self, side, target, x, sc):
+        """(e, exact): side = target solved for x, or None."""
+        exact = True
+        while side != ("name", x):
+            k = side[0]
+            if k == "neg":
+                side, target = side[1], ("neg", target)
+            elif k == "apply" and side[1] == ("name", "succ"):
+                side, target = side[2], ("bin", "-", target, ("num", 1))
+            elif k == "bin" and side[1] == "*" and side[2] == side[3] == ("name", x):
+                if not self._nonneg_var(x, sc):
+                    return None
+                side, target, exact = side[2], ("prefix", "isqrt", target), False
+            elif k == "bin" and side[1] in ("+", "-", "*"):
+                op, a, b = side[1], side[2], side[3]
+                in_a, in_b = _count_name(a, x) > 0, _count_name(b, x) > 0
+                if in_a and in_b:
+                    return None
+                if op == "+":
+                    side, target = (a, ("bin", "-", target, b)) if in_a else \
+                        (b, ("bin", "-", target, a))
+                elif op == "-":
+                    side, target = (a, ("bin", "+", target, b)) if in_a else \
+                        (b, ("bin", "-", a, target))
+                else:
+                    k_ = b if in_a else a
+                    if k_[0] != "num" or k_[1] == 0:
+                        return None
+                    side, target = (a if in_a else b), ("bin", "div", target, k_)
+                    exact = exact and abs(k_[1]) == 1
+            else:
+                return None
+        return target, exact
+
     def local(self, z, sc):
         if z.endswith("!"):
             return self.fresh(z[:-1] + "_out")
@@ -985,10 +1135,14 @@ class Compiler:
             sc.b[v] = code  # unchanged: no assignment needed
         elif re.fullmatch(r"[A-Za-z_]\w*(\.\w+)?", code) and not v.endswith("!"):
             sc.b[v] = code
+        elif _strip(code) in sc.memo:
+            sc.b[v] = sc.memo[_strip(code)]  # the same value was worked out already
         else:
             py = self.local(v, sc)
             out.append(wrap(f"{pad}{py} = {_strip(code)}"))
             sc.b[v] = py
+            if not re.fullmatch(r"-?\d+|'[^']*'|True|False|frozenset\(\)|Seq\(\)", _strip(code)):
+                sc.memo[_strip(code)] = py
         if self.nonneg(e, sc):
             sc.nonneg.add(v)
 

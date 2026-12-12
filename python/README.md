@@ -119,7 +119,8 @@ python -m zspec2py generate ..\examples\guess_game.z -o out\guess_game.py --back
 
 `generate` writes `out/guess_game.py`, a copy of the spec, and
 `out/test_guess_game.py`. Options: `--rounds` (default 4), `--runs`/`--steps`
-(harness size), `--seed`, `--model`.
+(harness size), `--seed`, `--model`, `--optimize` (see
+[Faster code](#faster-code---optimize)).
 
 ### Backends
 
@@ -161,6 +162,8 @@ variables) and prints the code that computes them:
 | `A or B` | try `A`, then `B`, each with the rest of the predicate |
 | `A => B`, with `A` known | `if A:` ... |
 | `exists k : S @ P` | `k` from an equation in `P`, else the elements of `S` tried in order |
+| an equation with one unknown inside `+`, `-`, `*` by a number, or `x * x` (`n' + 1 = n`, `3 * k = x?`, `k * k = x?`) | the unknown solved for (`n - 1`, `x // 3`, a whole square root) and checked, instead of a search |
+| `x? in {k : S @ t}` | `k` solved from `t = x?` when it can be, instead of building the set |
 | `y! in S`, nothing else fixing `y!` | the first element of `S` that works |
 | `a.Op`, `a.INIT`, `and a : S @ a.Op` (Object-Z) | the other objects' changes, planned first and made only if every part succeeds |
 | an after-state variable nothing constrains | keeps its value (in Init: 0, `{}`, `<>`, ...) |
@@ -178,6 +181,41 @@ the LLM, which writes only the stubs, and the usual check and repair loop runs.
 `--fallback none` leaves the stubs in place. A `%% driver:` main() is informal English,
 so it always needs the fallback; without one, the class is compiled and main() is
 skipped with a note. The LLM backend is only started when something needs it.
+
+## Faster code (`--optimize`)
+
+The compiled code is correct but literal: `#{k : 1 .. n @ k}` builds the set to count it.
+`--optimize` (with `--backend compile`) hands the passing module to the `--fallback` LLM and
+asks for a faster version with exactly the same behaviour:
+
+```bash
+zspec2py generate ../examples/numbers_to_words.z -o out/numbers_to_words.py --optimize
+```
+
+A candidate is kept only if
+
+1. it passes the conformance checker,
+2. it behaves exactly like the compiled module when both are driven with the same random
+   operation sequences, including the spec's own numbers and one either side of them
+   (three seeds, twice the usual number of runs and steps): the same refusals, the same
+   outputs, the same abstract state after every call; where the spec allows several
+   answers, it must make the same choice, and
+3. it spends at most 1/1.1 of the time in its operations on those calls.
+
+A failing or different candidate goes back to the LLM with the failure or the first
+difference, for up to three rounds. If none passes, the compiled module stays, so the
+worst case is a wasted LLM call, never wrong code. The checker and the comparison
+sample inputs rather than prove anything, so a bug on an input neither tries is still
+possible, but the comparison makes it unlikely. A `%% driver:` main() is kept as it is.
+
+The comparison is also a command of its own, for any two implementations of a spec:
+
+```bash
+zspec2py compare ../examples/bounded_queue.z out/queue_a.py out/queue_b.py
+```
+
+It prints `SAME on N steps`, or the first step where they differ, and the time each spent
+in its operations.
 
 ## Command-line programs (`%% driver:`)
 
@@ -276,14 +314,14 @@ src/zspec2py/lexer.py      tokens, newline handling
 src/zspec2py/parser.py     paragraphs, declarations, predicates, expressions
 src/zspec2py/spec.py       schema inclusion, Delta/Xi, decoration, schema calculus; finds state/Init/ops
 src/zspec2py/evaluator.py  finite evaluation of Z predicates over Python values
-src/zspec2py/checker.py    random-sequence conformance harness
+src/zspec2py/checker.py    random-sequence conformance harness; compare() for --optimize
 src/zspec2py/compiler.py   the deterministic compiler (--backend compile)
 src/zspec2py/generator.py  prompts, Claude and Ollama backends, the generate/check/repair loop
-src/zspec2py/cli.py        the zspec2py command (parse, check, generate)
+src/zspec2py/cli.py        the zspec2py command (parse, check, compare, generate)
 ../examples/               birthday_book.z (robust ops), bounded_queue.z (partial ops, constants, sequences),
                            guess.z (BOOL, Init with an input), guess_game.z (with a driver),
                            guess_braces.z (brace style)
 tests/                     parser/evaluator, checker (good and buggy implementations), generator loop
-                           (both backends, with fake servers), compiler (every example)
+                           (both backends, with fake servers), compiler (every example), --optimize
 out/                       your generated programs (ignored by .gitignore)
 ```

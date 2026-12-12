@@ -14,7 +14,9 @@ what it can't translate to an LLM (`--fallback`: a local Ollama model by default
 Claude, or `none`). With `--backend claude` or `--backend ollama` the LLM writes all of
 the code instead. Either way the tool drives the code with random operation sequences
 while evaluating the spec's own predicates, and sends any counterexample back to the
-model until the code passes. See
+model until the code passes. `--optimize` then asks the LLM for a faster version and
+keeps it only if it passes the checker and behaves exactly like the compiled code on the
+same calls. See
 [python/README.md](python/README.md#compiling-without-an-llm---backend-compile-the-default)
 and [csharp/README.md](csharp/README.md#compiling-without-an-llm---backend-compile-the-default).
 

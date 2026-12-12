@@ -1,4 +1,4 @@
-"""Command line: zspec2py parse|check|generate."""
+"""Command line: zspec2py parse|check|compare|generate."""
 from __future__ import annotations
 
 import argparse
@@ -29,6 +29,19 @@ def main(argv=None):
     c.add_argument("--dialect", choices=["z", "objectz"],
                    help="spec language (default: objectz for .oz files, else z)")
 
+    m = sub.add_parser("compare", help="run two implementations side by side on the same "
+                                       "random calls and report the first difference")
+    m.add_argument("spec")
+    m.add_argument("base")
+    m.add_argument("other")
+    m.add_argument("--runs", type=int, default=60)
+    m.add_argument("--steps", type=int, default=30)
+    m.add_argument("--seed", type=int, default=0)
+    m.add_argument("--pool", type=int, default=4, help="atoms per given set")
+    m.add_argument("--json", action="store_true")
+    m.add_argument("--dialect", choices=["z", "objectz"],
+                   help="spec language (default: objectz for .oz files, else z)")
+
     g = sub.add_parser("generate", help="write a Python implementation (compiled, or with an LLM)")
     g.add_argument("--backend", default="compile", choices=["compile", "claude", "ollama"],
                    help="compile (default): the deterministic compiler translates what "
@@ -38,6 +51,10 @@ def main(argv=None):
                    help="with --backend compile: the LLM for the parts the compiler can't "
                         "translate and for a %%%% driver: main() (default ollama; none "
                         "leaves them as stubs)")
+    g.add_argument("--optimize", action="store_true",
+                   help="with --backend compile: ask the --fallback LLM for a faster "
+                        "version, kept only if it passes the checker and behaves exactly "
+                        "like the compiled module on the same random and boundary calls")
     g.add_argument("--model", help="model name (default: claude-opus-5-5, or qwen3-coder "
                                     "for ollama)")
     g.add_argument("--ollama-url", help="Ollama server (default: $OLLAMA_HOST or "
@@ -82,6 +99,29 @@ def main(argv=None):
                              pool=a.pool, dialect=a.dialect)
             print(rep.to_json() if a.json else rep.summary())
             return 0 if rep.ok else 1
+        if a.cmd == "compare":
+            import json
+            from .checker import compare_files
+            res = compare_files(a.spec, a.base, a.other, runs=a.runs, steps=a.steps,
+                                seed=a.seed, pool=a.pool, dialect=a.dialect)
+            if a.json:
+                print(json.dumps(res, indent=2, default=str))
+            else:
+                if res["same"]:
+                    print(f"SAME on {res['steps']} steps")
+                else:
+                    print("DIFFERENT" if res.get("difference") else "could not compare")
+                    if res.get("difference"):
+                        d = res["difference"]
+                        print(f"  step {d['step']}:\n    {a.base}: {d['base']}\n"
+                              f"    {a.other}: {d['other']}")
+                for f in res.get("failures", []):
+                    print(f"- [{f.get('kind')}] {a.other}: {f.get('message')}")
+                tb, to = res.get("time_base", 0.0), res.get("time_other", 0.0)
+                if to:
+                    print(f"time in operations: {tb * 1000:.1f} ms vs {to * 1000:.1f} ms "
+                          f"({tb / to:.2f}x)")
+            return 0 if res["ok"] else 1
         if a.cmd == "generate":
             from .generator import (MODEL, ClaudeBackend, OllamaBackend, compile_generate,
                                     generate)
@@ -98,8 +138,10 @@ def main(argv=None):
                     (lambda: make_backend(a.fallback))  # made only if it is needed
                 rep = compile_generate(a.spec, out, fallback=fallback, max_rounds=a.rounds,
                                        runs=a.runs, steps=a.steps, seed=a.seed,
-                                       dialect=a.dialect, log=log)
+                                       dialect=a.dialect, log=log, optimize_code=a.optimize)
             else:
+                if a.optimize:
+                    log("note: --optimize works with --backend compile only; ignored")
                 rep = generate(a.spec, out, max_rounds=a.rounds, runs=a.runs, steps=a.steps,
                                seed=a.seed, backend=make_backend(a.backend),
                                dialect=a.dialect, log=log)

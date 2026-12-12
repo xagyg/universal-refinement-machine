@@ -120,6 +120,88 @@ def test_exists_choice_implies_and_defaults():
     assert b.abstract_state() == {"items": ["a"], "total": 10}
 
 
+SOLVE = """
++-- Count ---
+| n : N
++--
+
++-- InitCount ---
+| Count'
+|---
+| n' = 0
++--
+
++-- Up ---
+| Delta Count
+| x? : N
+|---
+| n' = n + x?
++--
+
+-- n' is fixed by an equation it is not alone in (the checker takes the precondition
+-- only from conjuncts without n', so n > 0 is written out)
++-- Down ---
+| Delta Count
+|---
+| n > 0
+| n' + 1 = n
++--
+
+-- k from 3 * k = x?, not by trying 0 .. 2000
++-- Third ---
+| Xi Count
+| x? : N
+| t! : N
+|---
+| x? in {k : 0 .. 2000 @ 3 * k}
+| exists k : 0 .. 2000 @ 3 * k = x? and t! = k
++--
+
+-- the comprehension is tested by solving 2 * k + 1 = x?, not by building it
++-- Odd ---
+| Xi Count
+| x? : N
+| ok! : N
+|---
+| x? in {k : 0 .. 2000 @ 2 * k + 1}
+| ok! = 1
++--
+"""
+
+
+def test_equations_are_solved_instead_of_searched():
+    spec = load_spec(SOLVE)
+    result = compile_spec(spec)
+    assert result.complete, result.summary()
+    code = result.code
+    assert "range(" not in code  # no search over 0 .. 2000, no comprehension built
+    assert "n_new = self.n - 1\n" in code and "(n_new + 1) == self.n" not in code
+    mod = load_code(code)
+    rep = check(spec, mod, runs=30, steps=20)
+    assert rep.ok, rep.summary()
+    c = mod.Count()
+    c.up(10)
+    c.down()
+    assert c.abstract_state() == {"n": 9}
+    assert c.third(12) == {"t": 4}
+    with pytest.raises(mod.PreconditionError):
+        c.third(13)
+    with pytest.raises(mod.PreconditionError):
+        c.third(3 * 2001)  # k would be outside 0 .. 2000
+    assert c.odd(7) == {"ok": 1}
+    with pytest.raises(mod.PreconditionError):
+        c.odd(8)
+    c.down(), c.down()
+    c2 = mod.Count()
+    with pytest.raises(mod.PreconditionError):
+        c2.down()  # n is 0
+
+
+def test_squares_use_a_whole_square_root():
+    code = compile_spec(load_spec(SEARCH)).code
+    assert "_isqrt(x)" in code and "range(" not in code.split("def _plan_root")[1].split("def ")[0]
+
+
 PROPERTY = """
 +-- Counter ---
 | n : N
