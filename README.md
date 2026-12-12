@@ -34,25 +34,66 @@ python/       zspec2py (src/, tests/, pyproject.toml)
 csharp/       zspec2cs (src/, tests/, zspec2cs.sln)
 ```
 
-## Quick start
+## Quick start: play a game
 
-The `urm` launcher at the top of the repository runs either implementation, and you
-can run it from any folder:
+`examples/guess_game.z` is a number-guessing game: the program picks a secret number
+from 1 to 100, and you guess until you find it. From the repository folder, generate it
+and run it:
 
 ```powershell
-urm python parse examples\guess_game.z           # zspec2py
-urm csharp parse examples\guess_game.z           # zspec2cs
-urm parse examples\guess_game.z                  # language not specified - python is the default
-
-urm python generate examples\guess_game.z -o out\guess_game      # compiled; Ollama adds only main()
-urm python check examples\guess_game.z out\guess_game
+urm python generate examples\guess_game.z -o out\guess_game.py
+python out\guess_game.py
 ```
 
-The first word picks the language: `python` (or `py`) or `csharp` (or `cs`, `c#`),
-with or without a leading `-`, so `urm -csharp ...` works too. Leave it out and you
-get Python. Everything after it goes to the tool unchanged, and file paths are
-relative to the folder you are in, not the repository. `urm` on its own prints a
-short usage; `urm python --help` and `urm csharp --help` list each tool's commands.
+This needs [Ollama](https://ollama.com) installed and running (`ollama pull qwen3-coder`
+once): the compiler writes the game's rules, and Ollama writes only `main()`, the part
+that reads your guesses and prints the answers.
+
+Type a number from 1 to 100 and press Enter. The program answers `too low`, `too high`
+or `correct`, and asks again if you type anything else. When you guess right it prints
+`You got it in <n> guesses.` and stops. Halving the range each time (50, then 25 or 75,
+and so on) always wins in seven guesses or fewer.
+
+No Ollama? With `--fallback none` no LLM is called and there is no `main()`, but you
+can play by calling the game's class from Python:
+
+```powershell
+urm python generate examples\guess_game.z -o out\guess_game.py --fallback none
+cd out
+python -c "from guess_game import Game; g = Game(42); print(g.guess(50), g.guess(42))"
+# {'r': 'tooHigh'} {'r': 'correct'}
+```
+
+The C# version is the same, with a folder instead of a file:
+
+```powershell
+urm csharp generate examples\guess_game.z -o out\guess_game_cs
+dotnet run --project out\guess_game_cs
+```
+
+### What's happening under the hood
+
+```powershell
+urm python parse examples\guess_game.z                     # the state, operations and interface the spec implies
+urm python generate examples\guess_game.z -o out\guess_game.py   # compile, then check against the spec
+urm python check examples\guess_game.z out\guess_game.py   # re-check any time
+```
+
+`parse` shows what the spec asks for: the state, its initialisation, the operations
+and the class interface they imply. `generate` compiles the schemas into code, hands
+only the `%% driver:` main() to the LLM, then runs the conformance checker, which drives
+the code with random sequences of guesses and evaluates the spec's own predicates after
+every step. `check` runs the same checker on any implementation, generated or written
+by hand.
+
+### The `urm` launcher
+
+`urm` runs either implementation, from any folder. The first word picks the language:
+`python` (or `py`) or `csharp` (or `cs`, `c#`), with or without a leading `-`, so
+`urm -csharp ...` works too. Leave it out and you get Python. Everything after it goes
+to the tool unchanged, and file paths are relative to the folder you are in, not the
+repository. `urm` on its own prints a short usage; `urm python --help` and
+`urm csharp --help` list each tool's commands.
 
 There are three versions of the launcher, one per shell:
 
@@ -67,40 +108,9 @@ side runs straight from `python\src`, so it needs no `pip install` (install
 `anthropic` if you use the Claude backend). The C# side uses `dotnet run`, so it
 needs the .NET 8 SDK and builds on first use.
 
-### Play the guessing game
+### Tests
 
-`examples/guess_game.z` is a number-guessing game: the program picks a secret number
-from 1 to 100, and you guess until you find it. Generate it, then run it:
-
-```powershell
-urm python generate examples\guess_game.z -o out\guess_game.py
-python out\guess_game.py
-```
-
-Type a number from 1 to 100 and press Enter. The program answers `too low`, `too high`
-or `correct`, and asks again if you type anything else. When you guess right it prints
-`You got it in <n> guesses.` and stops. Halving the range each time (50, then 25 or 75,
-and so on) always wins in seven guesses or fewer.
-
-The compiler writes the game's rules, and the `--fallback` LLM (Ollama by default, so it
-must be running) writes only `main()`, the part that reads your guesses and prints the
-answers. For the C# version, generate a folder and run it:
-
-```powershell
-urm csharp generate examples\guess_game.z -o out\guess_game_cs
-dotnet run --project out\guess_game_cs
-```
-
-With no LLM at all (`--fallback none`) there is no `main()`, but you can still play from
-Python by calling the class yourself:
-
-```powershell
-cd out
-python -c "from guess_game import Game; g = Game(42); print(g.guess(50), g.guess(42))"
-# {'r': 'tooHigh'} {'r': 'correct'}
-```
-
-Each implementation's tests still run from its own folder:
+Each implementation's tests run from its own folder:
 
 ```powershell
 cd python;    pip install -e .[test]; python -m pytest
