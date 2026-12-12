@@ -95,11 +95,15 @@ pip install -e .[claude]        # only if you use the Claude backend
 
 zspec2py parse    ../examples/guess_game.z               # show the implied interface
 
+# the deterministic compiler (the default backend; see below); this spec's
+# %% driver: main() is the only part it hands to the --fallback LLM (Ollama)
+zspec2py generate ../examples/guess_game.z -o out/guess_game.py
+
 # local model through Ollama (ollama pull qwen3-coder first)
 zspec2py generate ../examples/guess_game.z -o out/guess_game.py --backend ollama
 
 # or Claude (ant auth login, or set ANTHROPIC_API_KEY)
-zspec2py generate ../examples/guess_game.z -o out/guess_game.py
+zspec2py generate ../examples/guess_game.z -o out/guess_game.py --backend claude
 
 zspec2py check    ../examples/guess_game.z out/guess_game.py   # re-check any time
 pytest out/                                           # the generated conformance test
@@ -119,7 +123,7 @@ python -m zspec2py generate ..\examples\guess_game.z -o out\guess_game.py --back
 
 ### Backends
 
-| | `--backend claude` (default) | `--backend ollama` |
+| | `--backend claude` | `--backend ollama` |
 |---|---|---|
 | model | `claude-opus-5-5` | `qwen3-coder` (any pulled model via `--model`) |
 | server | Anthropic API | `--ollama-url`, else `$OLLAMA_HOST`, else `http://localhost:11434` |
@@ -136,6 +140,44 @@ plus several repair rounds can need more (`--num-ctx 65536`), and it warns when 
 prompt fills the window. Each repair round resends the whole conversation, so a
 local model gets slower round by round. The harness and the repair loop are the same
 for both backends; a weaker model may simply need more `--rounds`.
+
+## Compiling without an LLM (`--backend compile`, the default)
+
+Most operations in a spec are *constructive*: every after-state variable and output is
+given by an equation (`x' = e`, `y! = e`), perhaps under conditions or in cases. For
+those, zspec2py can write the code itself, with no model and no repair rounds:
+
+```bash
+zspec2py generate ../examples/numbers_to_words.z -o out/numbers_to_words.py   # --backend compile is the default
+```
+
+The compiler solves each schema for its unknowns (after-state, outputs, bound
+variables) and prints the code that computes them:
+
+| in the schema | in the code |
+|---|---|
+| a conjunct whose names are all known (`amount? <= maxAmount`) | a test: no case applies if it is false |
+| `x' = e` or `y! = e`, with `e` known | an assignment |
+| `A or B` | try `A`, then `B`, each with the rest of the predicate |
+| `A => B`, with `A` known | `if A:` ... |
+| `exists k : S @ P` | `k` from an equation in `P`, else the elements of `S` tried in order |
+| `y! in S`, nothing else fixing `y!` | the first element of `S` that works |
+| `a.Op`, `a.INIT`, `and a : S @ a.Op` (Object-Z) | the other objects' changes, planned first and made only if every part succeeds |
+| an after-state variable nothing constrains | keeps its value (in Init: 0, `{}`, `<>`, ...) |
+| axiomatic constants (`capacity : N1 \| capacity <= 5`) | values found by search that satisfy the predicate |
+
+The same spec always gives the same code, and the conformance checker still checks it.
+Each operation `Op` becomes `_plan_op()`, which works out the change and returns it
+(or raises `_NoCase`), and `op()`, which makes it, so a refusal never leaves a
+half-made change. Every example in `../examples` compiles completely.
+
+What it can't translate, an operation that only states a property such as "the output
+is sorted" or "some x! > n", is listed by operation and conjunct, and that method
+becomes a stub. `--fallback` (default `ollama`, or `claude`) then hands the module to
+the LLM, which writes only the stubs, and the usual check and repair loop runs.
+`--fallback none` leaves the stubs in place. A `%% driver:` main() is informal English,
+so it always needs the fallback; without one, the class is compiled and main() is
+skipped with a note. The LLM backend is only started when something needs it.
 
 ## Command-line programs (`%% driver:`)
 
@@ -235,12 +277,13 @@ src/zspec2py/parser.py     paragraphs, declarations, predicates, expressions
 src/zspec2py/spec.py       schema inclusion, Delta/Xi, decoration, schema calculus; finds state/Init/ops
 src/zspec2py/evaluator.py  finite evaluation of Z predicates over Python values
 src/zspec2py/checker.py    random-sequence conformance harness
+src/zspec2py/compiler.py   the deterministic compiler (--backend compile)
 src/zspec2py/generator.py  prompts, Claude and Ollama backends, the generate/check/repair loop
 src/zspec2py/cli.py        the zspec2py command (parse, check, generate)
 ../examples/               birthday_book.z (robust ops), bounded_queue.z (partial ops, constants, sequences),
                            guess.z (BOOL, Init with an input), guess_game.z (with a driver),
                            guess_braces.z (brace style)
 tests/                     parser/evaluator, checker (good and buggy implementations), generator loop
-                           (both backends, with fake servers)
+                           (both backends, with fake servers), compiler (every example)
 out/                       your generated programs (ignored by .gitignore)
 ```

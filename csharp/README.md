@@ -99,11 +99,15 @@ dotnet test                                          # the tool's own tests
 
 dotnet run --project src\ZSpec2Cs -- parse ..\examples\guess_game.z     # show the implied interface
 
+# the deterministic compiler (the default backend; see below); this spec's
+# %% driver: Main() is the only part it hands to the --fallback LLM (Ollama)
+dotnet run --project src\ZSpec2Cs -- generate ..\examples\guess_game.z -o out\guess_game
+
 # local model through Ollama (ollama pull qwen3-coder first)
 dotnet run --project src\ZSpec2Cs -- generate ..\examples\guess_game.z -o out\guess_game --backend ollama
 
 # or Claude (ant auth login, or set ANTHROPIC_API_KEY)
-dotnet run --project src\ZSpec2Cs -- generate ..\examples\guess_game.z -o out\guess_game
+dotnet run --project src\ZSpec2Cs -- generate ..\examples\guess_game.z -o out\guess_game --backend claude
 
 dotnet run --project src\ZSpec2Cs -- check ..\examples\guess_game.z out\guess_game   # re-check any time
 dotnet run --project out\guess_game                                               # play
@@ -126,7 +130,7 @@ size), `--seed`, `--model`; `check` also takes `--pool` (atoms per given set) an
 
 ### Backends
 
-| | `--backend claude` (default) | `--backend ollama` |
+| | `--backend claude` | `--backend ollama` |
 |---|---|---|
 | model | `claude-opus-5-5` | `qwen3-coder` (any pulled model via `--model`) |
 | server | Anthropic API (official `Anthropic` NuGet SDK) | `--ollama-url`, else `$OLLAMA_HOST`, else `http://localhost:11434` |
@@ -148,6 +152,46 @@ plus several repair rounds can need more (`--num-ctx 65536`), and it warns when 
 prompt fills the window. Each repair round resends the whole conversation, so a
 local model gets slower round by round. The harness and the repair loop are the same
 for both backends; a weaker model may simply need more `--rounds`.
+
+## Compiling without an LLM (`--backend compile`, the default)
+
+Most operations in a spec are *constructive*: every after-state variable and output is
+given by an equation (`x' = e`, `y! = e`), perhaps under conditions or in cases. For
+those, zspec2cs can write the code itself, with no model and no repair rounds:
+
+```bash
+dotnet run --project src/ZSpec2Cs -- generate ../examples/numbers_to_words.z -o out/numbers_to_words   # --backend compile is the default
+```
+
+The compiler solves each schema for its unknowns (after-state, outputs, bound
+variables) and prints the code that computes them:
+
+| in the schema | in the code |
+|---|---|
+| a conjunct whose names are all known (`amount? <= maxAmount`) | a test: no case applies if it is false |
+| `x' = e` or `y! = e`, with `e` known | an assignment |
+| `A or B` | try `A`, then `B`, each with the rest of the predicate |
+| `A => B`, with `A` known | `if (A) ...` |
+| `exists k : S @ P` | `k` from an equation in `P`, else the elements of `S` tried in order |
+| `y! in S`, nothing else fixing `y!` | the first element of `S` that works |
+| `a.Op`, `a.INIT`, `and a : S @ a.Op` (Object-Z) | the other objects' changes, planned first and made only if every part succeeds |
+| an after-state variable nothing constrains | keeps its value (in Init: 0, `{}`, `<>`, ...) |
+| axiomatic constants (`capacity : N1 \| capacity <= 5`) | values found by search that satisfy the predicate |
+
+The same spec always gives the same code, and the conformance checker still checks it.
+The generated file is self-contained: a small runtime (`ZSet`, `ZSeq`, `ZTup`, `Zrt`) is
+included at the bottom. Each operation `Op` becomes `PlanOp()`, which works out the change
+and returns it (or throws `ZNoCase`), and `Op()`, which makes it, so a refusal never
+leaves a half-made change. Every example in `../examples` compiles completely.
+
+What it can't translate, an operation that only states a property such as "the output
+is sorted" or "some x! > n", is listed by operation and conjunct, and that method
+becomes a stub that throws `NotImplementedException`. `--fallback` (default `ollama`, or
+`claude`) then hands the file to the LLM, which writes only the stubs, and the usual
+check and repair loop runs. `--fallback none` leaves the stubs in place. A `%% driver:`
+Main() is informal English, so it always needs the fallback; without one, the class is
+compiled and Main() is skipped with a note. The LLM backend is only started when
+something needs it.
 
 ## Command-line programs (`%% driver:`)
 
@@ -267,10 +311,11 @@ src/ZSpec2Cs/Interop.cs      Z values <-> C# values
 src/ZSpec2Cs/ImplLoader.cs   compiles an implementation in memory with Roslyn
 src/ZSpec2Cs/Checker.cs      random-sequence conformance harness and its report
 src/ZSpec2Cs/Generator.cs    prompts and the generate/check/repair loop
+src/ZSpec2Cs/Compiler.cs     the deterministic spec-to-C# compiler (--backend compile)
 src/ZSpec2Cs/Backends.cs     Claude (Anthropic SDK) and Ollama backends
 src/ZSpec2Cs/Program.cs      the zspec2cs command (parse, check, generate)
 ../examples/                 birthday_book.z, bounded_queue.z, guess.z, guess_game.z, guess_braces.z
-tests/ZSpec2Cs.Tests/        xUnit: parser/evaluator, dialect, checker, generator loop
+tests/ZSpec2Cs.Tests/        xUnit: parser/evaluator, dialect, checker, compiler, generator loop
                              (fake model, fake Ollama server, fake Anthropic API)
 tests/impls/                 hand-written good and buggy implementations the tests check
 out/                         your generated programs (ignored by .gitignore)

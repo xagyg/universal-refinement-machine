@@ -366,8 +366,10 @@ class OllamaBackend:
 
 
 def generate(spec_path, out_path, *, max_rounds=4, runs=40, steps=25, seed=0,
-             effort="high", client=None, backend=None, log=print, dialect=None) -> dict:
-    """A '%% driver:' annotation in the spec also asks for a main()."""
+             effort="high", client=None, backend=None, log=print, dialect=None,
+             prompt_extra="") -> dict:
+    """A '%% driver:' annotation in the spec also asks for a main(). prompt_extra is
+    added to the first prompt (the compile backend uses it to hand over its module)."""
     spec_path = Path(spec_path)
     out_path = Path(out_path)
     spec_text = spec_path.read_text(encoding="utf-8")
@@ -384,7 +386,8 @@ def generate(spec_path, out_path, *, max_rounds=4, runs=40, steps=25, seed=0,
         spec_copy.write_text(spec_text, encoding="utf-8")
 
     want_main = bool(spec.driver)
-    prompt = first_prompt(spec, spec_text) + (driver_prompt(spec) if want_main else "")
+    prompt = first_prompt(spec, spec_text) + (driver_prompt(spec) if want_main else "") + \
+        prompt_extra
     if want_main:
         log("  with a main() from the spec's driver annotation")
     messages = [{"role": "user", "content": prompt}]
@@ -453,3 +456,96 @@ def test_conforms_to_spec(seed):
     assert report.ok, report.summary()
 ''', encoding="utf-8")
     return test
+
+
+# -- the compile backend: deterministic translation, the LLM only for what is left --------
+
+def compiled_prompt(result, failures=None, want_main=False) -> str:
+    """Hands the compiler's module to the LLM, which fills in only what is missing."""
+    todo = []
+    if result.gaps:
+        todo.append("These parts were not translated; their methods are stubs that raise "
+                    "NotImplementedError. Write them:\n" +
+                    "\n".join("- " + g.text() for g in result.gaps))
+    if failures:
+        todo.append("The conformance harness rejected the module; fix the cause:\n" +
+                    json.dumps(failures[:3], indent=2, default=str))
+    if want_main:
+        todo.append("Add main() as described above.")
+    return f"""
+
+A deterministic compiler has already translated this specification into the module
+below. Keep every translated method exactly as it is and keep its conventions: each
+operation Op has a public op() and a _plan_op() that returns (changes, outputs,
+effects) without changing anything and raises _NoCase when no case applies; values
+inside the module use frozenset, Seq, tuple, int, bool and str.
+
+{chr(10).join(todo)}
+
+<compiled_module>
+{result.code}
+</compiled_module>
+
+Reply with the complete module."""
+
+
+def compile_generate(spec_path, out_path, *, fallback=None, max_rounds=4, runs=40,
+                     steps=25, seed=0, log=print, dialect=None) -> dict:
+    """Translate the spec with the deterministic compiler. Operations it can't
+    translate (and a %% driver: main()) go to the fallback LLM backend, if any (a
+    backend, or a function that makes one); the conformance checker verifies the
+    result either way."""
+    from .compiler import Untranslatable, compile_spec
+    spec_path = Path(spec_path)
+    out_path = Path(out_path)
+    spec_text = spec_path.read_text(encoding="utf-8")
+    dialect = dialect_for(spec_path, dialect)
+    spec = load_spec(spec_text, dialect)
+    if spec.state is None:
+        raise SystemExit("error: no state schema found (no operation uses Delta or Xi)")
+    try:
+        result = compile_spec(spec, spec_path.name)
+    except Untranslatable as e:
+        raise SystemExit(f"error: the compiler can't translate this spec: {e.args[0]}")
+    for line in result.summary().splitlines():
+        log("  " + line)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_copy = out_path.with_suffix(".oz" if dialect == "objectz" else ".z")
+    if spec_copy.resolve() != spec_path.resolve():
+        spec_copy.write_text(spec_text, encoding="utf-8")
+    out_path.write_text(result.code, encoding="utf-8")
+    want_main = bool(spec.driver)
+    info = {"compiled": result.translated, "gaps": [g.text() for g in result.gaps],
+            "notes": result.notes}
+    report = {"ok": False}
+    if result.complete:
+        log(f"compiled every operation; wrote {out_path}; running the conformance harness")
+        report = run_checker(spec_copy, out_path, runs, steps, seed)
+        if report.get("ok"):
+            log(f"  PASS ({steps_checked(report)} steps checked)")
+        else:
+            for f in report.get("failures", [])[:3]:
+                log(f"  FAIL [{f.get('kind')}] {f.get('message')}")
+    llm_needed = not result.complete or not report.get("ok") or want_main
+    if not llm_needed or fallback is None:
+        if want_main:
+            log("  note: the spec's %% driver: asks for a main(), which the compiler can't "
+                "write; use --fallback claude or ollama to have the LLM add it")
+        if not result.complete:
+            log(f"  {len(result.gaps)} part(s) left as stubs; use --fallback claude or "
+                "ollama to have the LLM write them")
+        write_test(spec_copy, out_path)
+        report.update(info, rounds=0, llm=False)
+        return report
+    if not hasattr(fallback, "complete"):
+        fallback = fallback()  # a factory: the backend is made only when it is needed
+    log(f"handing the module to {fallback.model} for: " + ", ".join(
+        (["the untranslated parts"] if result.gaps else []) +
+        (["the checker failures"] if result.complete and not report.get("ok") else []) +
+        (["main()"] if want_main else [])))
+    extra = compiled_prompt(result, None if report.get("ok") else report.get("failures"),
+                            want_main)
+    rep = generate(spec_path, out_path, max_rounds=max_rounds, runs=runs, steps=steps,
+                   seed=seed, backend=fallback, log=log, dialect=dialect, prompt_extra=extra)
+    rep.update(info, llm=True)
+    return rep

@@ -29,8 +29,15 @@ def main(argv=None):
     c.add_argument("--dialect", choices=["z", "objectz"],
                    help="spec language (default: objectz for .oz files, else z)")
 
-    g = sub.add_parser("generate", help="write a Python implementation with an LLM")
-    g.add_argument("--backend", default="claude", choices=["claude", "ollama"])
+    g = sub.add_parser("generate", help="write a Python implementation (compiled, or with an LLM)")
+    g.add_argument("--backend", default="compile", choices=["compile", "claude", "ollama"],
+                   help="compile (default): the deterministic compiler translates what "
+                        "it can, and --fallback writes the rest; claude or ollama: an LLM "
+                        "writes the whole module")
+    g.add_argument("--fallback", default="ollama", choices=["claude", "ollama", "none"],
+                   help="with --backend compile: the LLM for the parts the compiler can't "
+                        "translate and for a %%%% driver: main() (default ollama; none "
+                        "leaves them as stubs)")
     g.add_argument("--model", help="model name (default: claude-opus-5-5, or qwen3-coder "
                                     "for ollama)")
     g.add_argument("--ollama-url", help="Ollama server (default: $OLLAMA_HOST or "
@@ -76,18 +83,30 @@ def main(argv=None):
             print(rep.to_json() if a.json else rep.summary())
             return 0 if rep.ok else 1
         if a.cmd == "generate":
-            from .generator import MODEL, ClaudeBackend, OllamaBackend, generate
+            from .generator import (MODEL, ClaudeBackend, OllamaBackend, compile_generate,
+                                    generate)
             out = Path(a.out) if a.out else Path(a.spec).with_suffix(".py")
-            if a.backend == "ollama":
-                backend = OllamaBackend(a.model or "qwen3-coder", a.ollama_url, a.num_ctx,
-                                        temperature=a.temperature)
+
+            def make_backend(name):
+                if name == "ollama":
+                    return OllamaBackend(a.model or "qwen3-coder", a.ollama_url, a.num_ctx,
+                                         temperature=a.temperature)
+                return ClaudeBackend(model=a.model or MODEL, effort=a.effort)
+            log = lambda m: print(m, file=sys.stderr)  # noqa: E731
+            if a.backend == "compile":
+                fallback = None if a.fallback == "none" else \
+                    (lambda: make_backend(a.fallback))  # made only if it is needed
+                rep = compile_generate(a.spec, out, fallback=fallback, max_rounds=a.rounds,
+                                       runs=a.runs, steps=a.steps, seed=a.seed,
+                                       dialect=a.dialect, log=log)
             else:
-                backend = ClaudeBackend(model=a.model or MODEL, effort=a.effort)
-            rep = generate(a.spec, out, max_rounds=a.rounds, runs=a.runs, steps=a.steps,
-                           seed=a.seed, backend=backend, dialect=a.dialect,
-                           log=lambda m: print(m, file=sys.stderr))
+                rep = generate(a.spec, out, max_rounds=a.rounds, runs=a.runs, steps=a.steps,
+                               seed=a.seed, backend=make_backend(a.backend),
+                               dialect=a.dialect, log=log)
             status = "PASSES" if rep.get("ok") else "still FAILS"
-            print(f"{out} {status} the spec after {rep['rounds']} round(s); "
+            how = ("with no LLM rounds" if rep.get("llm") is False
+                   else f"after {rep['rounds']} round(s)")
+            print(f"{out} {status} the spec {how}; "
                   f"test: {out.with_name('test_' + out.name)}")
             return 0 if rep.get("ok") else 1
     except ZSyntaxError as e:

@@ -114,10 +114,14 @@ public static class Lexer
         return CleanNewlines(toks);
     }
 
+    static readonly HashSet<string> OperandEnd = [")", "]", "}", "|)", "<>", "~"];
+
     static List<Tok> CleanNewlines(List<Tok> toks)
     {
         var output = new List<Tok>();
         int depth = 0;
+        int seqDepth = 0;  // open sequence literals <a, b, ...>
+        var closers = new HashSet<Tok>(ReferenceEqualityComparer.Instance);  // '>' closing one
         for (int idx = 0; idx < toks.Count; idx++)
         {
             var t = toks[idx];
@@ -127,11 +131,23 @@ public static class Lexer
                 for (int j = idx + 1; j < toks.Count; j++)
                     if (toks[j].Kind != TokKind.NL) { nxt = toks[j]; break; }
                 Tok? prev = output.Count > 0 ? output[^1] : null;
-                if (prev == null || depth > 0 || prev.Kind == TokKind.NL || ContAfter.Contains(prev.Value)
+                // a '>' that closes <x?> ends an expression; only greater-than continues
+                bool cont = prev != null && ContAfter.Contains(prev.Value) && !closers.Contains(prev);
+                if (prev == null || depth > 0 || seqDepth > 0 || prev.Kind == TokKind.NL || cont
                     || nxt == null || ContBefore.Contains(nxt.Value))
                     continue;
                 output.Add(t);
                 continue;
+            }
+            Tok? before = output.Count > 0 ? output[^1] : null;
+            if (t.Value == "<" && t.Kind == TokKind.Op && !(before != null &&
+                    (before.Kind is TokKind.Ident or TokKind.Num || closers.Contains(before)
+                     || OperandEnd.Contains(before.Value))))
+                seqDepth++;  // '<' where an operand is expected opens a sequence
+            else if (t.Value == ">" && t.Kind == TokKind.Op && seqDepth > 0)
+            {
+                seqDepth--;
+                closers.Add(t);
             }
             if (t.Value is "(" or "[" or "{" or "(|") depth++;
             else if (t.Value is ")" or "]" or "}" or "|)") depth = Math.Max(0, depth - 1);

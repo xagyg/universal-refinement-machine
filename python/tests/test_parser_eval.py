@@ -73,3 +73,28 @@ def test_bang_equals_is_not_not_equals():
     spec = load_spec("schema S { r! : N | r!=1 }")
     assert spec.schemas["S"].pred == ("rel", "=", ("name", "r!"), ("num", 1))
     assert pred("x /= 2", x=1)
+
+
+def test_sequence_literal_at_line_end_ends_the_line():
+    """A '>' that closes <x?> ends the conjunct; only a greater-than '>' continues."""
+    from zspec2py.unparse import conjuncts, unparse
+    spec = load_spec("""[ITEM]
++-- Bag ---
+| items : seq ITEM
+| n : N
++--
++-- Add ---
+| Delta Bag
+| x? : ITEM
+|---
+| items' = items ^ <x?>
+| n' = n + 1
+| n >
+|   0
+| items' = <x?,
+|   x?> ^ items
++--
+""")
+    got = [unparse(c) for c in conjuncts(spec.schemas["Add"].pred)]
+    assert got[-4:] == ["items' = (items ^ <x?>)", "n' = (n + 1)", "n > 0",
+                        "items' = (<x?, x?> ^ items)"]

@@ -104,4 +104,30 @@ public class ParserEvalTests
         Assert.True(set.SetEquals([1, 2]));
         Assert.Equal(["b", "a"], (List<string>)Interop.ToClr(new ZSeq(["b", "a"]), typeof(IReadOnlyList<string>))!);
     }
+
+    /// <summary>A '>' that closes &lt;x?&gt; ends the conjunct; only a greater-than '>' continues.</summary>
+    [Fact]
+    public void SequenceLiteralAtLineEndEndsTheLine()
+    {
+        var spec = Spec.Load("""
+            [ITEM]
+            +-- Bag ---
+            | items : seq ITEM
+            | n : N
+            +--
+            +-- Add ---
+            | Delta Bag
+            | x? : ITEM
+            |---
+            | items' = items ^ <x?>
+            | n' = n + 1
+            | n >
+            |   0
+            | items' = <x?,
+            |   x?> ^ items
+            +--
+            """);
+        var got = Ast.Conjuncts(spec.Schemas["Add"].Pred).Select(c => Unparse.Text(c)).ToList();
+        Assert.Equal(["items' = (items ^ <x?>)", "n' = (n + 1)", "n > 0", "items' = (<x?, x?> ^ items)"], got[^4..]);
+    }
 }

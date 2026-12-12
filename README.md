@@ -8,9 +8,15 @@ against the spec on every step. The same spec language drives two implementation
 | **zspec2py** | Python | [python/](python/README.md) | `urm python ...` |
 | **zspec2cs** | C# | [csharp/](csharp/README.md) | `urm csharp ...` |
 
-Both work the same way: parse the spec, have an LLM (Claude or a local Ollama model)
-write the code, drive it with random operation sequences while evaluating the spec's
-own predicates, and send any counterexample back to the model until the code passes.
+Both work the same way. By default (`--backend compile`) a deterministic compiler
+translates the schemas straight into code, the same code every time, and sends only
+what it can't translate to an LLM (`--fallback`: a local Ollama model by default, or
+Claude, or `none`). With `--backend claude` or `--backend ollama` the LLM writes all of
+the code instead. Either way the tool drives the code with random operation sequences
+while evaluating the spec's own predicates, and sends any counterexample back to the
+model until the code passes. See
+[python/README.md](python/README.md#compiling-without-an-llm---backend-compile-the-default)
+and [csharp/README.md](csharp/README.md#compiling-without-an-llm---backend-compile-the-default).
 
 ## Layout
 
@@ -32,6 +38,7 @@ urm python parse examples\guess_game.z           # zspec2py
 urm csharp parse examples\guess_game.z           # zspec2cs
 urm parse examples\guess_game.z                  # language not specified - python is the default
 
+urm python generate examples\guess_game.z -o out\guess_game            # compiled; Ollama adds only main()
 urm python generate examples\guess_game.z -o out\guess_game --backend ollama
 urm python check examples\guess_game.z out\guess_game
 ```
