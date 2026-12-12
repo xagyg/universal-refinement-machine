@@ -8,17 +8,21 @@ against the spec on every step. The same spec language drives two implementation
 | **zspec2py** | Python | [python/](python/README.md) | `urm python ...` |
 | **zspec2cs** | C# | [csharp/](csharp/README.md) | `urm csharp ...` |
 
-Both work the same way. By default (`--backend compile`) a deterministic compiler
-translates the schemas straight into code, the same code every time, and sends only
-what it can't translate to an LLM (`--fallback`: a local Ollama model by default, or
-Claude, or `none`). With `--backend claude` or `--backend ollama` the LLM writes all of
-the code instead. Either way the tool drives the code with random operation sequences
-while evaluating the spec's own predicates, and sends any counterexample back to the
-model until the code passes. `--optimize` then asks the LLM for a faster version and
-keeps it only if it passes the checker and behaves exactly like the compiled code on the
-same calls. See
-[python/README.md](python/README.md#compiling-without-an-llm---backend-compile-the-default)
-and [csharp/README.md](csharp/README.md#compiling-without-an-llm---backend-compile-the-default).
+Both work the same way: they turn the spec into code, then drive the code with random
+operation sequences while evaluating the spec's own predicates, and send any
+counterexample back to the LLM until the code passes. The `generate` command's main
+options choose who writes the code:
+
+| Option | Description |
+|---|---|
+| `--backend compile` | The default. A deterministic compiler translates the schemas straight into code, the same code every time, with no LLM. |
+| `--backend claude`, `--backend ollama` | Claude or a local Ollama model writes all of the code. |
+| `--fallback ollama`, `--fallback claude`, `--fallback none` | With `compile`: the LLM that writes only what the compiler can't translate, such as a `%% driver:` main(). Ollama is the default; `none` never calls an LLM. |
+| `--optimize` | With `compile`: asks the fallback LLM for a faster version, kept only if it passes the checker and behaves exactly like the compiled code on the same calls. |
+
+See [python/README.md](python/README.md#compiling-without-an-llm---backend-compile-the-default)
+and [csharp/README.md](csharp/README.md#compiling-without-an-llm---backend-compile-the-default)
+for every option.
 
 ## Layout
 
@@ -41,7 +45,6 @@ urm csharp parse examples\guess_game.z           # zspec2cs
 urm parse examples\guess_game.z                  # language not specified - python is the default
 
 urm python generate examples\guess_game.z -o out\guess_game      # compiled; Ollama adds only main()
-urm python generate examples\guess_game.z -o out\guess_game --backend ollama
 urm python check examples\guess_game.z out\guess_game
 ```
 
