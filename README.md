@@ -38,7 +38,7 @@ urm python parse examples\guess_game.z           # zspec2py
 urm csharp parse examples\guess_game.z           # zspec2cs
 urm parse examples\guess_game.z                  # language not specified - python is the default
 
-urm python generate examples\guess_game.z -o out\guess_game            # compiled; Ollama adds only main()
+urm python generate examples\guess_game.z -o out\guess_game      # compiled; Ollama adds only main()
 urm python generate examples\guess_game.z -o out\guess_game --backend ollama
 urm python check examples\guess_game.z out\guess_game
 ```
