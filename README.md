@@ -64,6 +64,39 @@ side runs straight from `python\src`, so it needs no `pip install` (install
 `anthropic` if you use the Claude backend). The C# side uses `dotnet run`, so it
 needs the .NET 8 SDK and builds on first use.
 
+### Play the guessing game
+
+`examples/guess_game.z` is a number-guessing game: the program picks a secret number
+from 1 to 100, and you guess until you find it. Generate it, then run it:
+
+```powershell
+urm python generate examples\guess_game.z -o out\guess_game.py
+python out\guess_game.py
+```
+
+Type a number from 1 to 100 and press Enter. The program answers `too low`, `too high`
+or `correct`, and asks again if you type anything else. When you guess right it prints
+`You got it in <n> guesses.` and stops. Halving the range each time (50, then 25 or 75,
+and so on) always wins in seven guesses or fewer.
+
+The compiler writes the game's rules, and the `--fallback` LLM (Ollama by default, so it
+must be running) writes only `main()`, the part that reads your guesses and prints the
+answers. For the C# version, generate a folder and run it:
+
+```powershell
+urm csharp generate examples\guess_game.z -o out\guess_game_cs
+dotnet run --project out\guess_game_cs
+```
+
+With no LLM at all (`--fallback none`) there is no `main()`, but you can still play from
+Python by calling the class yourself:
+
+```powershell
+cd out
+python -c "from guess_game import Game; g = Game(42); print(g.guess(50), g.guess(42))"
+# {'r': 'tooHigh'} {'r': 'correct'}
+```
+
 Each implementation's tests still run from its own folder:
 
 ```powershell
