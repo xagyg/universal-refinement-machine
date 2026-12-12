@@ -122,6 +122,90 @@ public class CompilerTests
         Assert.Equal("PreconditionException", Assert.ThrowsAny<Exception>(() => Call(b, "Pick")).GetType().Name);
     }
 
+    const string Solve = """
+        +-- Count ---
+        | n : N
+        +--
+
+        +-- InitCount ---
+        | Count'
+        |---
+        | n' = 0
+        +--
+
+        +-- Up ---
+        | Delta Count
+        | x? : N
+        |---
+        | n' = n + x?
+        +--
+
+        -- n' is fixed by an equation it is not alone in (the checker takes the precondition
+        -- only from conjuncts without n', so n > 0 is written out)
+        +-- Down ---
+        | Delta Count
+        |---
+        | n > 0
+        | n' + 1 = n
+        +--
+
+        -- k from 3 * k = x?, not by trying 0 .. 2000
+        +-- Third ---
+        | Xi Count
+        | x? : N
+        | t! : N
+        |---
+        | x? in {k : 0 .. 2000 @ 3 * k}
+        | exists k : 0 .. 2000 @ 3 * k = x? and t! = k
+        +--
+
+        -- the comprehension is tested by solving 2 * k + 1 = x?, not by building it
+        +-- Odd ---
+        | Xi Count
+        | x? : N
+        | ok! : N
+        |---
+        | x? in {k : 0 .. 2000 @ 2 * k + 1}
+        | ok! = 1
+        +--
+        """;
+
+    [Fact]
+    public void EquationsAreSolvedInsteadOfSearched()
+    {
+        var spec = Spec.Load(Solve);
+        var result = Compiler.CompileSpec(spec);
+        Assert.True(result.Complete, result.Summary());
+        var plans = result.Code[..result.Code.IndexOf("class ZNoCase")];  // the code before the runtime
+        Assert.DoesNotContain("Zrt.Choices", plans);  // no search over 0 .. 2000...
+        Assert.DoesNotContain("Zrt.Range", plans);  // ...and no comprehension built
+        Assert.Contains("long n_new = this.n - 1L;", plans);
+        Assert.DoesNotContain("n_new + 1L == this.n", plans);  // exact: no test needed
+        var asm = Build(result);
+        var rep = Checker.Check(spec, asm, runs: 30, steps: 20);
+        Assert.True(rep.Ok, rep.Summary());
+        var c = New(asm, "Count");
+        Call(c, "Up", 10L);
+        Call(c, "Down");
+        Assert.Equal(9L, ((Dictionary<string, object?>)Call(c, "AbstractState")!)["n"]);
+        Assert.Equal(4L, ((Dictionary<string, object?>)Call(c, "Third", 12L)!)["t"]);
+        Assert.Equal("PreconditionException", Assert.ThrowsAny<Exception>(() => Call(c, "Third", 13L)).GetType().Name);
+        Assert.Equal("PreconditionException", Assert.ThrowsAny<Exception>(() => Call(c, "Third", 3L * 2001)).GetType().Name);
+        Assert.Equal(1L, ((Dictionary<string, object?>)Call(c, "Odd", 7L)!)["ok"]);
+        Assert.Equal("PreconditionException", Assert.ThrowsAny<Exception>(() => Call(c, "Odd", 8L)).GetType().Name);
+        Assert.Equal("PreconditionException", Assert.ThrowsAny<Exception>(() => Call(New(asm, "Count"), "Down")).GetType().Name);
+    }
+
+    [Fact]
+    public void SquaresUseAWholeSquareRoot()
+    {
+        var code = Compiler.CompileSpec(Spec.Load(Search, "z")).Code;
+        var root = code[code.IndexOf("ZPlan PlanRoot(")..];
+        root = root[..root.IndexOf("\n    }")];
+        Assert.Contains("Zrt.Isqrt(x)", root);
+        Assert.DoesNotContain("foreach", root);
+    }
+
     const string Property = """
         +-- Counter ---
         | n : N

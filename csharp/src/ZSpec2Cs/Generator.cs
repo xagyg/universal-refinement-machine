@@ -348,6 +348,38 @@ public static class Generator
         }
     }
 
+    /// <summary>Runs 'zspec2cs compare --json' in a child process, so that an infinite loop in
+    /// the candidate cannot hang the optimizer.</summary>
+    public static CompareResult RunCompare(string specPath, string basePath, string otherPath, int runs, int steps, int seed,
+                                           int timeoutSeconds = 300)
+    {
+        string dll = typeof(Generator).Assembly.Location;
+        string host = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } h && File.Exists(h)
+            ? h
+            : Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "") == "dotnet" ? Environment.ProcessPath! : "dotnet";
+        var psi = new ProcessStartInfo(host)
+        {
+            RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+        };
+        foreach (var a in new[] { dll, "compare", specPath, basePath, otherPath, "--json", "--runs", runs.ToString(),
+                                  "--steps", steps.ToString(), "--seed", seed.ToString() })
+            psi.ArgumentList.Add(a);
+        using var proc = Process.Start(psi)!;
+        var stdout = proc.StandardOutput.ReadToEndAsync();
+        var stderr = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(timeoutSeconds * 1000))
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            return new CompareResult { Failures = [new Failure { Kind = "timeout", Message = $"the comparison did not finish within {timeoutSeconds}s (infinite loop?)" }] };
+        }
+        try { return CompareResult.FromJson(stdout.Result); }
+        catch (Exception)
+        {
+            string err = stderr.Result.Length > 0 ? stderr.Result : stdout.Result;
+            return new CompareResult { Failures = [new Failure { Kind = "harness", Message = "the comparison crashed", Error = err.Length > 3000 ? err[^3000..] : err }] };
+        }
+    }
+
     public static string ProjectFile(bool exe) => $"""
         <Project Sdk="Microsoft.NET.Sdk">
 
@@ -477,7 +509,7 @@ public static class Generator
     /// either way.</summary>
     public static CompileReport CompileGenerate(string specPath, string outDir, Func<ILlmBackend>? fallback = null,
                                                 int maxRounds = 4, int runs = 40, int steps = 25, int seed = 0,
-                                                Action<string>? log = null, string? dialect = null)
+                                                Action<string>? log = null, string? dialect = null, bool optimize = false)
     {
         log ??= Console.Error.WriteLine;
         string specText = File.ReadAllText(specPath);
@@ -514,7 +546,13 @@ public static class Generator
             if (!result.Complete)
                 log($"  {result.Gaps.Count} part(s) left as stubs; use --fallback claude or ollama to have the LLM write them");
             report.Rounds = 0;
-            return new CompileReport(report, result, false);
+            OptimizeReport? opt = null;
+            if (optimize && report.Ok)
+            {
+                if (fallback == null) log("  --optimize needs an LLM: use --fallback claude or ollama; skipped");
+                else opt = Optimize(specCopy, codePath, fallback(), runs: runs, steps: steps, seed: seed, log: log, keepMain: wantMain);
+            }
+            return new CompileReport(report, result, false) { Optimize = opt };
         }
         var backend = fallback();
         var reasons = new List<string>();
@@ -524,7 +562,130 @@ public static class Generator
         log($"handing the file to {backend.Model} for: {string.Join(", ", reasons)}");
         string extra = CompiledPrompt(result, report.Ok ? null : report.Failures, wantMain);
         var rep = Generate(specPath, outDir, backend, maxRounds, runs, steps, seed, log, dialect, extra);
-        return new CompileReport(rep, result, true);
+        OptimizeReport? opt2 = optimize && rep.Ok
+            ? Optimize(specCopy, codePath, backend, runs: runs, steps: steps, seed: seed, log: log, keepMain: wantMain)
+            : null;
+        return new CompileReport(rep, result, true) { Optimize = opt2 };
+    }
+
+    // -- --optimize: a faster version from the LLM, kept only if it behaves the same -----------
+
+    public static string OptimizePrompt(string specText, string code) => $"""
+        Below is a Z specification and a C# file that implements it correctly: it passes the
+        conformance harness. Make the file faster without changing its behaviour.
+
+        Every public method must give exactly the same results as now for every input and
+        state: the same outputs, the same refusals (PreconditionException, thrown before any
+        change), the same AbstractState(). Where the spec leaves a choice open, keep the choice
+        the file makes now, because your version is compared with this one call by call on many
+        random and boundary inputs. Keep the class names, the public constructors, method names
+        and parameters, the Constants class, the PreconditionException class and the abstract
+        view returned by AbstractState(); you may change anything inside them (concrete data
+        structures, caching, closed forms instead of searches, fewer copies). Keep a Program
+        class with Main(), if there is one, unchanged. Framework libraries only.
+
+        <specification>
+        {specText}
+        </specification>
+
+        <file>
+        {code}
+        </file>
+
+        Reply with the complete faster file in one ```csharp block.
+        """;
+
+    /// <summary>Asks the backend for a faster version of the passing file at codePath. A
+    /// candidate is kept only if it passes the conformance checker, behaves exactly like the
+    /// file on the same random operation sequences (three seeds, twice the usual size), and
+    /// spends at most 1/minSpeedup of the time in its operations. Otherwise the file is left
+    /// as it was.</summary>
+    public static OptimizeReport Optimize(string specPath, string codePath, ILlmBackend backend, int maxRounds = 3,
+                                          int runs = 40, int steps = 25, int seed = 0, double minSpeedup = 1.1,
+                                          Action<string>? log = null, bool keepMain = false)
+    {
+        log ??= Console.Error.WriteLine;
+        string baseCode = File.ReadAllText(codePath);
+        string work = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(codePath))!, ".optimize");
+        string baseDir = Path.Combine(work, "base"), candDir = Path.Combine(work, "candidate");
+        Directory.CreateDirectory(baseDir);
+        Directory.CreateDirectory(candDir);
+        string basePath = Path.Combine(baseDir, Path.GetFileName(codePath));
+        string candPath = Path.Combine(candDir, Path.GetFileName(codePath));
+        File.WriteAllText(basePath, baseCode);
+        var messages = new List<ChatMessage> { new("user", OptimizePrompt(File.ReadAllText(specPath), baseCode)) };
+        var info = new OptimizeReport();
+        try
+        {
+            for (int rnd = 1; rnd <= maxRounds; rnd++)
+            {
+                info.Rounds = rnd;
+                log($"optimize round {rnd}: asking {backend.Model} for a faster version");
+                var (text, raw) = backend.Complete(messages, log);
+                messages.Add(new ChatMessage("assistant", text, raw));
+                string? code = ExtractCode(text);
+                if (code == null)
+                {
+                    messages.Add(new ChatMessage("user", "Reply with the complete file in one ```csharp block."));
+                    continue;
+                }
+                if (keepMain && !HasMain(code))
+                {
+                    log("  Main() is missing; asking again");
+                    messages.Add(new ChatMessage("user", "Keep the class Program with Main() unchanged. Reply with the complete file."));
+                    continue;
+                }
+                File.WriteAllText(candPath, code);
+                var rep = RunChecker(specPath, candPath, runs, steps, seed + rnd);
+                if (!rep.Ok)
+                {
+                    foreach (var f in rep.Failures.Take(3)) log($"  FAIL [{f.Kind}] {f.Message}");
+                    messages.Add(new ChatMessage("user", RepairPrompt(rep) + "\nKeep it at least as fast, and keep the behaviour of the original file."));
+                    continue;
+                }
+                double tBase = 0, tCand = 0;
+                CompareResult? diff = null;
+                for (int k = 0; k < 3; k++)
+                {
+                    var cmp = RunCompare(specPath, basePath, candPath, runs * 2, steps * 2, seed + 100 * rnd + k);
+                    if (!cmp.Ok) { diff = cmp; break; }
+                    tBase += cmp.TimeBase;
+                    tCand += cmp.TimeOther;
+                }
+                if (diff != null)
+                {
+                    string what = diff.Difference != null
+                        ? System.Text.Json.JsonSerializer.Serialize(diff.Difference, new System.Text.Json.JsonSerializerOptions { WriteIndented = true })
+                        : System.Text.Json.JsonSerializer.Serialize(diff.Failures.FirstOrDefault());
+                    log($"  behaves differently from the compiled file: {(what.Length > 300 ? what[..300] : what)}");
+                    messages.Add(new ChatMessage("user",
+                        "Your version passes the harness but behaves differently from the original file on the same calls " +
+                        "(the first difference is below). Keep exactly the original behaviour, including the choices it makes " +
+                        "where the spec allows several. Reply with the complete file.\n\n" + what));
+                    continue;
+                }
+                double speedup = tCand > 0 ? tBase / tCand : double.PositiveInfinity;
+                info.Speedup = Math.Round(speedup, 2);
+                if (speedup >= minSpeedup)
+                {
+                    File.WriteAllText(codePath, code);
+                    log($"  same behaviour and {speedup:F1}x faster in its operations ({tBase * 1000:F1} ms -> {tCand * 1000:F1} ms); kept it");
+                    info.Optimized = true;
+                    return info;
+                }
+                log($"  same behaviour but not faster ({speedup:F2}x)");
+                messages.Add(new ChatMessage("user",
+                    $"Your version behaves the same but is not faster: the original spent {tBase * 1000:F1} ms in its operations " +
+                    $"and yours {tCand * 1000:F1} ms on the same calls. Find where the time goes and make it faster. " +
+                    "Reply with the complete file."));
+            }
+            log("  no faster version found; kept the compiled file");
+            return info;
+        }
+        finally
+        {
+            try { Directory.Delete(work, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
     }
 }
 
@@ -533,4 +694,15 @@ public static class Generator
 public sealed record CompileReport(Report Report, CompileResult Compiled, bool UsedLlm)
 {
     public bool Ok => Report.Ok;
+    /// <summary>What --optimize did, when it ran.</summary>
+    public OptimizeReport? Optimize { get; init; }
+}
+
+/// <summary>What --optimize did: whether a faster version was kept, after how many rounds,
+/// and the last measured speedup of a candidate that behaved the same.</summary>
+public sealed class OptimizeReport
+{
+    public bool Optimized { get; set; }
+    public int Rounds { get; set; }
+    public double? Speedup { get; set; }
 }

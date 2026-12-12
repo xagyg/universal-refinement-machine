@@ -1,4 +1,4 @@
-// Command line: zspec2cs parse|check|generate.
+// Command line: zspec2cs parse|check|compare|generate.
 namespace ZSpec2Cs;
 
 public static class Program
@@ -10,18 +10,24 @@ public static class Program
           zspec2cs parse    <spec.z> [--dialect z|objectz]
           zspec2cs check    <spec.z> <impl.cs | folder> [--runs N] [--steps N] [--seed N] [--pool N] [--json]
                             [--dialect z|objectz]
+          zspec2cs compare  <spec.z> <base.cs | folder> <other.cs | folder> [--runs N] [--steps N] [--seed N]
+                            [--pool N] [--json] [--dialect z|objectz]
           zspec2cs generate <spec.z> [-o <folder>] [--backend compile|claude|ollama] [--model M]
-                            [--fallback claude|ollama|none]
+                            [--fallback claude|ollama|none] [--optimize]
                             [--ollama-url URL] [--num-ctx N] [--temperature T] [--effort low|medium|high|xhigh|max]
                             [--rounds N] [--runs N] [--steps N] [--seed N] [--dialect z|objectz]
 
         parse     show the state, Init, operations and the C# interface the spec implies
         check     compile a C# implementation and check it against the spec
+        compare   run two implementations side by side on the same random calls and report
+                  the first difference, and the time each spends in its operations
         generate  write a C# implementation and check it. By default (--backend compile) a
                   deterministic compiler translates the spec without an LLM and hands only
                   what it can't translate to --fallback (local Ollama by default; none to
                   never call an LLM). --backend claude or ollama has an LLM write the whole
-                  file, check it, and repair it until it passes
+                  file, check it, and repair it until it passes. --optimize (with compile) asks
+                  the --fallback LLM for a faster version and keeps it only if it passes the
+                  checker and behaves exactly like the compiled file on the same calls
 
         --dialect  the spec language: objectz for Object-Z classes; the default is objectz
                    for .oz files and z otherwise
@@ -41,6 +47,7 @@ public static class Program
             {
                 case "parse": return Parse(a);
                 case "check": return Check(a);
+                case "compare": return CompareCmd(a);
                 case "generate": return GenerateCmd(a);
                 default:
                     Console.Error.WriteLine($"unknown command '{argv[0]}'\n\n{Usage}");
@@ -93,6 +100,25 @@ public static class Program
         return rep.Ok ? 0 : 1;
     }
 
+    static int CompareCmd(Args a)
+    {
+        a.Need(3, "compare <spec.z> <base.cs | folder> <other.cs | folder>");
+        var res = Checker.CompareFiles(a.Pos[0], a.Pos[1], a.Pos[2], runs: a.Int("runs", 60), steps: a.Int("steps", 30),
+                                       seed: a.Int("seed", 0), pool: a.Int("pool", 4), dialect: a.Dialect());
+        if (a.Flag("json")) { Console.WriteLine(res.ToJson()); return res.Ok ? 0 : 1; }
+        if (res.Same) Console.WriteLine($"SAME on {res.Steps} steps");
+        else if (res.Difference is { } d)
+        {
+            Console.WriteLine("DIFFERENT");
+            Console.WriteLine($"  step {d.Step}:\n    {a.Pos[1]}: {d.Base}\n    {a.Pos[2]}: {d.Other}");
+        }
+        else Console.WriteLine("could not compare");
+        foreach (var f in res.Failures) Console.WriteLine($"- [{f.Kind}] {a.Pos[2]}: {f.Message}");
+        if (res.TimeOther > 0)
+            Console.WriteLine($"time in operations: {res.TimeBase * 1000:F1} ms vs {res.TimeOther * 1000:F1} ms ({res.TimeBase / res.TimeOther:F2}x)");
+        return res.Ok ? 0 : 1;
+    }
+
     static void MakeBackendCheck(string name)
     {
         if (name is not ("claude" or "ollama"))
@@ -119,11 +145,13 @@ public static class Program
             Func<ILlmBackend>? factory = fb == "none" ? null : () => MakeBackend(a, fb);
             if (fb != "none") MakeBackendCheck(fb);
             var cr = Generator.CompileGenerate(specPath, outDir, factory, maxRounds: a.Int("rounds", 4), runs: a.Int("runs", 40),
-                                               steps: a.Int("steps", 25), seed: a.Int("seed", 0), dialect: a.Dialect());
+                                               steps: a.Int("steps", 25), seed: a.Int("seed", 0), dialect: a.Dialect(),
+                                               optimize: a.Flag("optimize"));
             string how = cr.UsedLlm ? $"after {cr.Report.Rounds} LLM round(s)" : "with no LLM rounds";
             Console.WriteLine($"{outDir} {(cr.Ok ? "PASSES" : "still FAILS")} the spec {how}; re-check: zspec2cs check {specPath} {outDir}");
             return cr.Ok ? 0 : 1;
         }
+        if (a.Flag("optimize")) Console.Error.WriteLine("note: --optimize works with --backend compile only; ignored");
         ILlmBackend backend = MakeBackend(a, backendName);
         var rep = Generator.Generate(specPath, outDir, backend, maxRounds: a.Int("rounds", 4), runs: a.Int("runs", 40),
                                      steps: a.Int("steps", 25), seed: a.Int("seed", 0), dialect: a.Dialect());
@@ -138,7 +166,7 @@ sealed class Args
 {
     public List<string> Pos { get; } = [];
     readonly Dictionary<string, string?> opts = [];
-    static readonly HashSet<string> Flags = ["json"];
+    static readonly HashSet<string> Flags = ["json", "optimize"];
 
     public static Args Parse(string[] argv)
     {

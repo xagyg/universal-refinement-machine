@@ -30,6 +30,45 @@ public sealed class Failure
     [JsonPropertyName("error")] public string? Error { get; set; }
 }
 
+/// <summary>One step as the comparison sees it: the call, the state before, whether it
+/// refused, the outputs and the state after, all in Z notation.</summary>
+public sealed record StepRecord(
+    [property: JsonPropertyName("call")] string Call,
+    [property: JsonPropertyName("before")] string Before,
+    [property: JsonPropertyName("refused")] bool Refused,
+    [property: JsonPropertyName("outputs")] string? Outputs,
+    [property: JsonPropertyName("after")] string After);
+
+public sealed class Difference
+{
+    [JsonPropertyName("step")] public int Step { get; set; }
+    [JsonPropertyName("base")] public StepRecord? Base { get; set; }
+    [JsonPropertyName("other")] public StepRecord? Other { get; set; }
+}
+
+/// <summary>The result of running two implementations side by side.</summary>
+public sealed class CompareResult
+{
+    static readonly JsonSerializerOptions Json = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    /// <summary>The second implementation passes the checker and behaves like the first.</summary>
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("same")] public bool Same { get; set; }
+    [JsonPropertyName("difference")] public Difference? Difference { get; set; }
+    [JsonPropertyName("steps")] public int Steps { get; set; }
+    [JsonPropertyName("base_ok")] public bool BaseOk { get; set; }
+    [JsonPropertyName("failures")] public List<Failure> Failures { get; set; } = [];
+    [JsonPropertyName("time_base")] public double TimeBase { get; set; }
+    [JsonPropertyName("time_other")] public double TimeOther { get; set; }
+
+    public string ToJson() => JsonSerializer.Serialize(this, Json);
+    public static CompareResult FromJson(string json) => JsonSerializer.Deserialize<CompareResult>(json, Json)!;
+}
+
 public sealed class Stats
 {
     [JsonPropertyName("runs")] public int Runs { get; set; }
@@ -154,6 +193,11 @@ public sealed class Checker
     Registry registry = new();
     Heap heap = new();
     HashSet<ObjRef> near = [];
+
+    /// <summary>When set, every step that calls the implementation is written down here.</summary>
+    public List<StepRecord>? Recorded { get; set; }
+    /// <summary>Seconds spent inside the implementation's operations.</summary>
+    public double ImplSeconds { get; private set; }
 
     public Checker(Spec spec, Assembly asm, int pool = 4, int seed = 0)
     {
@@ -934,12 +978,15 @@ public sealed class Checker
         };
         bool refused = false;
         object? output = null;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             output = Invoke(method, obj, Arrange(method, args));
+            ImplSeconds += clock.Elapsed.TotalSeconds;
         }
         catch (Exception e)
         {
+            ImplSeconds += clock.Elapsed.TotalSeconds;
             if (refusal != null && refusal.IsInstanceOfType(e)) refused = true;
             else
             {
@@ -955,6 +1002,15 @@ public sealed class Checker
             return false;
         }
         ctx.After = ShowState(now);
+        if (Recorded != null)
+        {
+            string? shownOut = null;
+            if (Keyed(output) is { } d)
+                shownOut = "{" + string.Join(", ", d.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                    .Select(kv => $"{kv.Key}: {(kv.Value == null ? "null" : Z.Show(FromClr(kv.Value)))}")) + "}";
+            else if (output != null) shownOut = output.ToString();
+            Recorded.Add(new StepRecord(call, Fmt(ShowState(st)), refused, shownOut, Fmt(ShowState(now))));
+        }
         var after = heap;
         var root = oz ? registry.Ref(obj) : null;
         if (oz && ShowHeapChanges(before, after, root) is { Count: > 0 } changes) ctx.Objects = changes;
@@ -1059,6 +1115,51 @@ public sealed class Checker
 
     public static Report Check(Spec spec, Assembly asm, int runs = 30, int steps = 20, int seed = 0, int pool = 4) =>
         new Checker(spec, asm, pool, seed).Run(runs, steps);
+
+    /// <summary>Drives two implementations with the same random operation sequences (the same
+    /// seed gives the same calls as long as they behave the same) and reports the first step
+    /// where they differ in a refusal, an output or the state after, whether the second one
+    /// passes the checker, and the time each spent in its operations.</summary>
+    public static CompareResult Compare(Spec spec, Assembly baseAsm, Assembly otherAsm, int runs = 60, int steps = 30,
+                                        int seed = 0, int pool = 4)
+    {
+        var a = new Checker(spec, baseAsm, pool, seed) { Recorded = [] };
+        var repA = a.Run(runs, steps);
+        var b = new Checker(spec, otherAsm, pool, seed) { Recorded = [] };
+        var repB = b.Run(runs, steps);
+        List<StepRecord> ra = a.Recorded!, rb = b.Recorded!;
+        Difference? diff = null;
+        for (int i = 0; i < Math.Max(ra.Count, rb.Count); i++)
+        {
+            var x = i < ra.Count ? ra[i] : null;
+            var y = i < rb.Count ? rb[i] : null;
+            if (x != y) { diff = new Difference { Step = i + 1, Base = x, Other = y }; break; }
+        }
+        return new CompareResult
+        {
+            Ok = repB.Ok && diff == null, Same = diff == null, Difference = diff, Steps = rb.Count, BaseOk = repA.Ok,
+            Failures = repB.Failures.Take(3).ToList(), TimeBase = a.ImplSeconds, TimeOther = b.ImplSeconds,
+        };
+    }
+
+    public static CompareResult CompareFiles(string specPath, string basePath, string otherPath, int runs = 60, int steps = 30,
+                                             int seed = 0, int pool = 4, string? dialect = null)
+    {
+        var spec = Spec.LoadFile(specPath, dialect);
+        var asms = new List<Assembly>();
+        foreach (var p in new[] { basePath, otherPath })
+        {
+            try { asms.Add(ImplLoader.Load(p)); }
+            catch (CompileException e)
+            {
+                return new CompareResult
+                {
+                    Failures = [new Failure { Kind = "compile", Message = $"{p} does not compile", Failed = [.. e.Errors] }],
+                };
+            }
+        }
+        return Compare(spec, asms[0], asms[1], runs, steps, seed, pool);
+    }
 
     public static Report CheckFile(string specPath, string implPath, int runs = 30, int steps = 20, int seed = 0, int pool = 4,
                                    string? dialect = null)

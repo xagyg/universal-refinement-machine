@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -266,6 +267,27 @@ def run_checker(spec_path: Path, impl_path: Path, runs: int, steps: int, seed: i
                 "checker crashed", "error": (proc.stderr or proc.stdout)[-3000:]}]}
 
 
+def run_compare(spec_path: Path, base_path: Path, other_path: Path, runs: int, steps: int,
+                seed: int, timeout: int = 300) -> dict:
+    """'zspec2py compare --json' in a child process, so that an infinite loop in the
+    candidate cannot hang the optimizer."""
+    pkg_root = str(Path(__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": pkg_root + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    cmd = [sys.executable, "-m", "zspec2py", "compare", str(spec_path), str(base_path),
+           str(other_path), "--json", "--runs", str(runs), "--steps", str(steps),
+           "--seed", str(seed)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "same": False, "failures": [{"kind": "timeout", "message":
+                f"the comparison did not finish within {timeout}s (infinite loop?)"}]}
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {"ok": False, "same": False, "failures": [{"kind": "harness", "message":
+                "the comparison crashed", "error": (proc.stderr or proc.stdout)[-3000:]}]}
+
+
 class ClaudeBackend:
     """Claude via the Anthropic SDK (adaptive thinking, streamed)."""
 
@@ -490,7 +512,7 @@ Reply with the complete module."""
 
 
 def compile_generate(spec_path, out_path, *, fallback=None, max_rounds=4, runs=40,
-                     steps=25, seed=0, log=print, dialect=None) -> dict:
+                     steps=25, seed=0, log=print, dialect=None, optimize_code=False) -> dict:
     """Translate the spec with the deterministic compiler. Operations it can't
     translate (and a %% driver: main()) go to the fallback LLM backend, if any (a
     backend, or a function that makes one); the conformance checker verifies the
@@ -536,6 +558,15 @@ def compile_generate(spec_path, out_path, *, fallback=None, max_rounds=4, runs=4
                 "ollama to have the LLM write them")
         write_test(spec_copy, out_path)
         report.update(info, rounds=0, llm=False)
+        if optimize_code and report.get("ok"):
+            if fallback is None:
+                log("  --optimize needs an LLM: use --fallback claude or ollama; skipped")
+            else:
+                if not hasattr(fallback, "complete"):
+                    fallback = fallback()
+                report["optimize"] = optimize(spec_copy, out_path, fallback, runs=runs,
+                                              steps=steps, seed=seed, log=log,
+                                              keep_main=want_main)
         return report
     if not hasattr(fallback, "complete"):
         fallback = fallback()  # a factory: the backend is made only when it is needed
@@ -548,4 +579,124 @@ def compile_generate(spec_path, out_path, *, fallback=None, max_rounds=4, runs=4
     rep = generate(spec_path, out_path, max_rounds=max_rounds, runs=runs, steps=steps,
                    seed=seed, backend=fallback, log=log, dialect=dialect, prompt_extra=extra)
     rep.update(info, llm=True)
+    if optimize_code and rep.get("ok"):
+        rep["optimize"] = optimize(spec_copy, out_path, fallback, runs=runs, steps=steps,
+                                   seed=seed, log=log, keep_main=want_main)
     return rep
+
+
+# -- --optimize: a faster version from the LLM, kept only if it behaves the same -----------
+
+def optimize_prompt(spec_text: str, code: str) -> str:
+    return f"""Below is a Z specification and a Python module that implements it correctly: it
+passes the conformance harness. Make the module faster without changing its behaviour.
+
+Every public method must give exactly the same results as now for every input and
+state: the same outputs, the same refusals (PreconditionError, raised before any change),
+the same abstract_state(). Where the spec leaves a choice open, keep the choice the module
+makes now, because your version is compared with this one call by call on many random
+and boundary inputs. Keep the class names, method names and parameters, CONSTANTS, the
+PreconditionError class and the abstract view returned by abstract_state(); you may change
+anything inside them (concrete data structures, caching, closed forms instead of searches,
+fewer copies). Keep main() and the __main__ guard, if there are any, unchanged.
+Standard library only.
+
+<specification>
+{spec_text}
+</specification>
+
+<module>
+{code}
+</module>
+
+Reply with the complete faster module in one ```python block."""
+
+
+def optimize(spec_path, code_path, backend, *, max_rounds=3, runs=40, steps=25, seed=0,
+             min_speedup=1.1, log=print, keep_main=False) -> dict:
+    """Asks the backend for a faster version of the passing module at code_path. A
+    candidate is kept only if it passes the conformance checker, behaves exactly like the
+    module on the same random operation sequences (three seeds, twice the usual size),
+    and spends at most 1/min_speedup of the time in its operations. Otherwise the module
+    is left as it was. Returns what happened."""
+    spec_path, code_path = Path(spec_path), Path(code_path)
+    base_code = code_path.read_text(encoding="utf-8")
+    work = code_path.parent / ".optimize"
+    work.mkdir(exist_ok=True)
+    base = work / f"{code_path.stem}_base.py"
+    cand = work / f"{code_path.stem}_candidate.py"
+    base.write_text(base_code, encoding="utf-8")
+    messages = [{"role": "user", "content": optimize_prompt(
+        spec_path.read_text(encoding="utf-8"), base_code)}]
+    try:
+        return _optimize_rounds(spec_path, code_path, backend, base, cand, messages,
+                                max_rounds, runs, steps, seed, min_speedup, log, keep_main)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _optimize_rounds(spec_path, code_path, backend, base, cand, messages, max_rounds, runs,
+                     steps, seed, min_speedup, log, keep_main):
+    info = {"optimized": False, "rounds": 0, "speedup": None}
+    for rnd in range(1, max_rounds + 1):
+        info["rounds"] = rnd
+        log(f"optimize round {rnd}: asking {backend.model} for a faster version")
+        text, content = backend.complete(messages, log)
+        messages.append({"role": "assistant", "content": content})
+        code = extract_code(text)
+        if code is None:
+            messages.append({"role": "user", "content":
+                             "Reply with the complete module in one ```python block."})
+            continue
+        if keep_main and not has_main(code):
+            log("  main() is missing; asking again")
+            messages.append({"role": "user", "content": "Keep main() and the "
+                             "if __name__ == \"__main__\": main() guard unchanged. Reply "
+                             "with the complete module."})
+            continue
+        cand.write_text(code, encoding="utf-8")
+        rep = run_checker(spec_path, cand, runs, steps, seed + rnd)
+        if not rep.get("ok"):
+            for f in rep.get("failures", [])[:3]:
+                log(f"  FAIL [{f.get('kind')}] {f.get('message')}")
+            messages.append({"role": "user", "content": repair_prompt(rep) +
+                             "\nKeep it at least as fast, and keep the behaviour of the "
+                             "original module."})
+            continue
+        t_base = t_cand = 0.0
+        diff = None
+        for k in range(3):
+            cmp = run_compare(spec_path, base, cand, runs * 2, steps * 2, seed + 100 * rnd + k)
+            if not cmp.get("ok"):
+                diff = cmp
+                break
+            t_base += cmp.get("time_base", 0.0)
+            t_cand += cmp.get("time_other", 0.0)
+        if diff is not None:
+            what = diff.get("difference") or (diff.get("failures") or [{}])[0]
+            log(f"  behaves differently from the compiled module: "
+                f"{json.dumps(what, default=str)[:300]}")
+            messages.append({"role": "user", "content":
+                             "Your version passes the harness but behaves differently from "
+                             "the original module on the same calls (the first difference "
+                             "is below). Keep exactly the original behaviour, including the "
+                             "choices it makes where the spec allows several. Reply with "
+                             "the complete module.\n\n" +
+                             json.dumps(what, indent=2, default=str)})
+            continue
+        speedup = t_base / t_cand if t_cand > 0 else float("inf")
+        info["speedup"] = round(speedup, 2)
+        if speedup >= min_speedup:
+            code_path.write_text(code, encoding="utf-8")
+            log(f"  same behaviour and {speedup:.1f}x faster in its operations "
+                f"({t_base * 1000:.1f} ms -> {t_cand * 1000:.1f} ms); kept it")
+            info["optimized"] = True
+            return info
+        log(f"  same behaviour but not faster ({speedup:.2f}x)")
+        messages.append({"role": "user", "content":
+                         f"Your version behaves the same but is not faster: the original "
+                         f"spent {t_base * 1000:.1f} ms in its operations and yours "
+                         f"{t_cand * 1000:.1f} ms on the same calls. Find where the time "
+                         f"goes and make it faster. Reply with the complete module."})
+    log("  no faster version found; kept the compiled module")
+    return info

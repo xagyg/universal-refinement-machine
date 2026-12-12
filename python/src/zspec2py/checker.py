@@ -16,6 +16,7 @@ import json
 import math
 import random
 import sys
+import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -275,6 +276,8 @@ class Checker:
         self.registry = Registry()
         self.heap = {}
         self.near = set()  # objects the current state refers to
+        self.impl_time = 0.0  # seconds spent inside the implementation's operations
+        self.last_out, self.last_refused = None, None
 
     def target(self, state, init, ops):
         """The class (state, Init, operations) being driven."""
@@ -659,6 +662,7 @@ class Checker:
 
     def step(self, obj, op: Schema, method, st, trace, calls, refusals):
         rep = self.report
+        self.last_out, self.last_refused = None, None
         heap = self.heap
         pre_env = self.env({**st, **({HEAP: heap} if self.oz else {})})
         after_names = {n + "'" for n in self.state_vars} | {n for n, _ in op.outputs()}
@@ -697,9 +701,12 @@ class Checker:
                "inputs": {k: show(v) for k, v in inputs.items()},
                "before": show_state(st), "trace": list(trace)}
         refused = False
+        t0 = time.perf_counter()
         try:
             out = getattr(obj, method)(**py_inputs)
+            self.impl_time += time.perf_counter() - t0
         except Exception as e:
+            self.impl_time += time.perf_counter() - t0
             if self.refusal is not None and isinstance(e, self.refusal):
                 refused = True
                 out = None
@@ -719,6 +726,7 @@ class Checker:
             changes = show_heap_changes(heap, heap2, skip={root})
             if changes:
                 ctx["objects"] = changes
+        self.last_out, self.last_refused = out, refused
         if refused:
             refusals[op.name] += 1
             pre = explicit_pre(op.pred, after_names)
@@ -810,3 +818,67 @@ def check_file(spec_path, impl_path, dialect=None, **kw) -> Report:
         r.fail("import", f"could not import {impl_path}", error=traceback.format_exc(limit=4))
         return r
     return check(spec, mod, **kw)
+
+
+# -- comparing two implementations ---------------------------------------------------------
+
+class _Recorder(Checker):
+    """A checker that also writes down every step: the call, the state before, whether it
+    refused, the outputs and the state after."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.steps = []
+
+    def step(self, obj, op, method, st, trace, calls, refusals):
+        n = len(trace)
+        ok = super().step(obj, op, method, st, trace, calls, refusals)
+        if len(trace) > n:  # the operation was called
+            out = self.last_out
+            if isinstance(out, dict):
+                out = {k: show(from_py(v)) for k, v in sorted(out.items())}
+            after = show_state(self.last_state) if ok else "(stopped: see the checker report)"
+            self.steps.append({"call": trace[-1], "before": show_state(st),
+                               "refused": self.last_refused, "outputs": out, "after": after})
+        return ok
+
+
+def compare(spec: Spec, base, other, runs=60, steps=30, seed=0, pool=4) -> dict:
+    """Drives two implementations with the same random operation sequences (the same seed
+    gives the same calls as long as they behave the same) and reports the first step where
+    they differ in a refusal, an output or the state after, whether the second one passes
+    the checker, and the time each spent in its operations."""
+    recs = []
+    for mod in (base, other):
+        r = _Recorder(spec, mod, pool=pool, seed=seed)
+        rep = r.run(runs=runs, steps=steps)
+        recs.append((r, rep))
+    (ra, repa), (rb, repb) = recs
+    diff = None
+    for i, (x, y) in enumerate(zip(ra.steps, rb.steps)):
+        if x != y:
+            diff = {"step": i + 1, "base": x, "other": y}
+            break
+    else:
+        if len(ra.steps) != len(rb.steps):
+            i = min(len(ra.steps), len(rb.steps))
+            diff = {"step": i + 1, "base": ra.steps[i] if i < len(ra.steps) else "(no more steps)",
+                    "other": rb.steps[i] if i < len(rb.steps) else "(no more steps)"}
+    return {"ok": repb.ok and diff is None, "same": diff is None, "difference": diff,
+            "steps": len(rb.steps), "base_ok": repa.ok,
+            "failures": repb.failures[:3],
+            "time_base": ra.impl_time, "time_other": rb.impl_time}
+
+
+def compare_files(spec_path, base_path, other_path, dialect=None, **kw) -> dict:
+    spec = load_spec_file(spec_path, dialect)
+    mods = []
+    for p in (base_path, other_path):
+        try:
+            mods.append(load_module(Path(p)))
+        except Exception:
+            return {"ok": False, "same": False, "difference": None, "steps": 0,
+                    "failures": [{"kind": "import", "message": f"could not import {p}",
+                                  "error": traceback.format_exc(limit=4)}],
+                    "time_base": 0.0, "time_other": 0.0}
+    return compare(spec, mods[0], mods[1], **kw)
